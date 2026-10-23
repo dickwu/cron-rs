@@ -109,7 +109,7 @@ cargo install --git https://github.com/dickwu/cron-rs
 | `cron-rs status` | Show status of all tasks |
 | `cron-rs doctor` | Diagnose common issues |
 | `cron-rs regenerate` | Regenerate systemd units from DB and remove orphaned cron-rs units |
-| `cron-rs regenerate --rewrite-all` | Explicitly rewrite every generated systemd unit |
+| `cron-rs regenerate --rewrite-all` | Deprecated alias: `regenerate` always rewrites every unit |
 | `cron-rs task list` | List all tasks |
 | `cron-rs task create <name>` | Create a task (`--command`, `--schedule`, `--tag`/`--tags`, `--local`) |
 | `cron-rs task show <name\|id>` | Show task details |
@@ -317,7 +317,7 @@ Hyperf-related tasks so generated units use a shared `flock`:
 ```bash
 cron-rs task edit staff-api-sync-patient-increment --lock-key staff-api-boot
 cron-rs task edit staff-api-sync-patient-increment --sandbox-profile staff-api-hyperf
-cron-rs regenerate --rewrite-all
+cron-rs regenerate
 ```
 
 With a lock key set, the generated service wraps `cron-rs run`:
@@ -340,7 +340,7 @@ writes to:
 - `/run/cron-rs/locks`, for shared boot locks
 - `/server/staff-api/runtime`, for Hyperf's runtime/cache files (set
   `CRON_RS_STAFF_API_DIR` in the daemon's `.env` if the app lives elsewhere,
-  then `cron-rs regenerate --rewrite-all`)
+  then `cron-rs regenerate`)
 
 The profile also enables settings such as `NoNewPrivileges=true`,
 `PrivateTmp=true`, `PrivateDevices=true`, and `ProtectSystem=strict`.
