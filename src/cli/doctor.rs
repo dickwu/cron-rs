@@ -347,6 +347,37 @@ pub async fn run_regenerate() -> anyhow::Result<()> {
         }
     }
 
+    // Make systemd's enablement match the database. This matters after an
+    // upgrade: tasks whose names were not unit-safe get a new unit name
+    // (the old one was removed above as an orphan), and the new timer must
+    // be enabled and started or the task would silently stop firing.
+    println!("Syncing timer enablement with the database...");
+    let mut sync_failures = 0;
+    for task in &tasks {
+        let timer = unit_gen::timer_filename(&task.name);
+        let action = if task.enabled { "enable" } else { "disable" };
+        match std::process::Command::new("systemctl")
+            .args(["--user", action, "--now", &timer])
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                sync_failures += 1;
+                eprintln!(
+                    "  WARNING: {action} --now {timer} failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+            }
+            Err(e) => {
+                sync_failures += 1;
+                eprintln!("  WARNING: Could not run systemctl: {}", e);
+            }
+        }
+    }
+    if sync_failures == 0 {
+        println!("  {} timer(s) synced: OK", tasks.len());
+    }
+
     // daemon-reload alone does not make an active timer recompute its next
     // elapse from a rewritten OnCalendar; restart the active cron-rs timers
     // so regenerated schedules (e.g. stagger seconds) take effect now.
