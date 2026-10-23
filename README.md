@@ -211,7 +211,7 @@ All endpoints under `/api/v1/` require JWT auth (`Authorization: Bearer <token>`
 | GET | `/api/v1/dashboard/{summary,runs,activity,heatmap,task-activity}` | Dashboard aggregates |
 | GET/PUT | `/api/v1/settings` | Settings (e.g. `retention_days`, default 30; `0` keeps runs forever) |
 | GET | `/api/v1/schedule/preview` | Validate an OnCalendar expression via `systemd-analyze` and return the next times (`?expr=...&count=5`) |
-| GET | `/api/v1/events` | SSE event stream (`task_*` / `run_*` events carrying task or run summaries, never output; the daemon polls the DB once a second) |
+| GET | `/api/v1/events` | SSE event stream, polled from the DB once a second. Events: `task_created`, `task_updated`, `task_deleted`, `task_enabled`, `task_disabled` (`{task}` / `{task_id}`); `run_started`, `run_completed`, `run_failed`, `run_updated` (`{run}` summary, never output); `run_output` (`{run_id, task_id, stdout_bytes, stderr_bytes, next_offset}`, fetch the bytes from `/runs/{id}/log`); `hook_fired` (`{hook_run}`); `heartbeat` |
 
 `PUT /api/v1/tasks/{id}` is a partial update: an absent field keeps its
 value, an explicit `null` clears nullable fields (`timeout_secs`, `lock_key`,
