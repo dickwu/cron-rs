@@ -118,9 +118,7 @@ impl Database {
         // hand freed pages (deleted run output) back to the filesystem. This
         // must be set before the first table is created; existing databases
         // keep their mode and simply reuse freed pages.
-        let mut rows = conn
-            .query("SELECT COUNT(*) FROM sqlite_master", ())
-            .await?;
+        let mut rows = conn.query("SELECT COUNT(*) FROM sqlite_master", ()).await?;
         let table_count = match rows.next().await? {
             Some(row) => row.get::<i64>(0)?,
             None => 0,

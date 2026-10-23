@@ -314,18 +314,20 @@ async fn test_executor_streams_chunks() {
 
     let result = handle.await.unwrap().unwrap();
     assert_eq!(result.exit_code, 0);
-    assert!(result.stdout.is_empty(), "streamed output is not duplicated in memory");
+    assert!(
+        result.stdout.is_empty(),
+        "streamed output is not duplicated in memory"
+    );
 }
 
 // Timeouts kill the whole process group (including background children).
 #[tokio::test]
 async fn test_executor_timeout_kills_process_group() {
     let marker = std::env::temp_dir().join(format!("cron-rs-pg-{}", uuid::Uuid::new_v4()));
-    let cmd = format!(
-        "(sleep 3; touch {}) & sleep 30",
-        marker.display()
-    );
-    let result = executor::execute_command(&cmd, Some(1), None).await.unwrap();
+    let cmd = format!("(sleep 3; touch {}) & sleep 30", marker.display());
+    let result = executor::execute_command(&cmd, Some(1), None)
+        .await
+        .unwrap();
     assert!(result.timed_out);
     assert_eq!(result.exit_code, -1);
     assert!(result.duration_ms < 10_000);
@@ -347,11 +349,22 @@ async fn test_executor_passes_env() {
     assert_eq!(result.stdout, "failed");
 }
 
-async fn read_all(conn: &libsql::Connection, run_id: &str, stream: db::output::LogStream) -> String {
-    db::output::read_log(conn, run_id, stream, Some(0), Some(db::output::MAX_LOG_LIMIT), None)
-        .await
-        .unwrap()
-        .data
+async fn read_all(
+    conn: &libsql::Connection,
+    run_id: &str,
+    stream: db::output::LogStream,
+) -> String {
+    db::output::read_log(
+        conn,
+        run_id,
+        stream,
+        Some(0),
+        Some(db::output::MAX_LOG_LIMIT),
+        None,
+    )
+    .await
+    .unwrap()
+    .data
 }
 
 // Full runner path: partial output is visible in the DB while the run is still
@@ -440,8 +453,20 @@ async fn timeout_retries_keep_all_output_and_fire_exhausted_hooks() {
     task.retry_delay_secs = 1;
     task.timeout_secs = Some(1);
     let created = db::tasks::create(&conn, &task).await.unwrap();
-    hook(&conn, &created.id, HookType::Failure, "printf 'fail:%s:%s' \"$CRON_RS_RUN_STATUS\" \"$CRON_RS_ATTEMPT\"").await;
-    hook(&conn, &created.id, HookType::RetryExhausted, "printf 'exhausted:%s' \"$CRON_RS_TASK_NAME\"").await;
+    hook(
+        &conn,
+        &created.id,
+        HookType::Failure,
+        "printf 'fail:%s:%s' \"$CRON_RS_RUN_STATUS\" \"$CRON_RS_ATTEMPT\"",
+    )
+    .await;
+    hook(
+        &conn,
+        &created.id,
+        HookType::RetryExhausted,
+        "printf 'exhausted:%s' \"$CRON_RS_TASK_NAME\"",
+    )
+    .await;
 
     let exit = runner::run_task(&created.id, &created.name, path.to_str().unwrap())
         .await
@@ -456,7 +481,11 @@ async fn timeout_retries_keep_all_output_and_fire_exhausted_hooks() {
     assert_eq!(runs[0].attempt, 2, "max_retries=1 means two attempts");
 
     let out = read_all(&conn, &runs[0].id, db::output::LogStream::Combined).await;
-    assert_eq!(out.matches("try\n").count(), 2, "both attempts kept: {out:?}");
+    assert_eq!(
+        out.matches("try\n").count(),
+        2,
+        "both attempts kept: {out:?}"
+    );
     assert!(out.contains("--- attempt 2 ---"), "{out:?}");
     assert!(out.contains("timed out"), "{out:?}");
 
@@ -472,7 +501,10 @@ async fn timeout_retries_keep_all_output_and_fire_exhausted_hooks() {
     hook_out.sort();
     assert_eq!(
         hook_out,
-        vec!["exhausted:timeout-retry".to_string(), "fail:timeout:2".to_string()]
+        vec![
+            "exhausted:timeout-retry".to_string(),
+            "fail:timeout:2".to_string()
+        ]
     );
 
     cleanup_db(&path);
@@ -483,7 +515,9 @@ async fn timeout_retries_keep_all_output_and_fire_exhausted_hooks() {
 async fn output_cap_keeps_head_and_tail() {
     let (database, path) = setup_db().await;
     let conn = database.connect().await.unwrap();
-    let task = db::tasks::create(&conn, &make_test_task("cap", "true")).await.unwrap();
+    let task = db::tasks::create(&conn, &make_test_task("cap", "true"))
+        .await
+        .unwrap();
     let run = db::runs::create_job_run(
         &conn,
         &JobRun {
@@ -504,11 +538,17 @@ async fn output_cap_keeps_head_and_tail() {
 
     use db::output::OutputStream::Stdout;
     let mut w = db::output::OutputWriter::new(&run.id, 16 * 1024);
-    w.append(&conn, &[(Stdout, b"HEAD".to_vec())]).await.unwrap();
+    w.append(&conn, &[(Stdout, b"HEAD".to_vec())])
+        .await
+        .unwrap();
     for _ in 0..20 {
-        w.append(&conn, &[(Stdout, vec![b'.'; 4096])]).await.unwrap();
+        w.append(&conn, &[(Stdout, vec![b'.'; 4096])])
+            .await
+            .unwrap();
     }
-    w.append(&conn, &[(Stdout, b"TAIL".to_vec())]).await.unwrap();
+    w.append(&conn, &[(Stdout, b"TAIL".to_vec())])
+        .await
+        .unwrap();
 
     let summary = db::runs::get_job_run_summary(&conn, &run.id).await.unwrap();
     assert_eq!(summary.stdout_bytes, 8 + 20 * 4096);
@@ -524,13 +564,27 @@ async fn output_cap_keeps_head_and_tail() {
     let stored: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
     assert!(stored <= 16 * 1024 + 4096, "stored {stored} bytes");
 
-    let head = db::output::read_log(&conn, &run.id, db::output::LogStream::Stdout, Some(0), Some(4), None)
-        .await
-        .unwrap();
+    let head = db::output::read_log(
+        &conn,
+        &run.id,
+        db::output::LogStream::Stdout,
+        Some(0),
+        Some(4),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(head.data, "HEAD");
-    let tail = db::output::read_log(&conn, &run.id, db::output::LogStream::Stdout, None, None, Some(4))
-        .await
-        .unwrap();
+    let tail = db::output::read_log(
+        &conn,
+        &run.id,
+        db::output::LogStream::Stdout,
+        None,
+        None,
+        Some(4),
+    )
+    .await
+    .unwrap();
     assert_eq!(tail.data, "TAIL");
     assert!(tail.truncated);
 

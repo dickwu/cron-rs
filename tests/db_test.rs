@@ -196,9 +196,10 @@ async fn t40_cascade_deletes() {
     assert!(hooks.is_empty(), "Hooks should be deleted by CASCADE");
 
     // Verify job runs are deleted
-    let runs = db::runs::list_job_run_summaries(&conn, Some(&created_task.id), None, None, None, None)
-        .await
-        .unwrap();
+    let runs =
+        db::runs::list_job_run_summaries(&conn, Some(&created_task.id), None, None, None, None)
+            .await
+            .unwrap();
     assert!(runs.is_empty(), "Job runs should be deleted by CASCADE");
 
     cleanup_db(&path);
@@ -672,15 +673,17 @@ async fn run_crud_list_with_filters() {
     assert_eq!(all.len(), 3);
 
     // Filter by task_id
-    let task1_runs = db::runs::list_job_run_summaries(&conn, Some(&task1.id), None, None, None, None)
-        .await
-        .unwrap();
+    let task1_runs =
+        db::runs::list_job_run_summaries(&conn, Some(&task1.id), None, None, None, None)
+            .await
+            .unwrap();
     assert_eq!(task1_runs.len(), 2);
 
     // Filter by status
-    let failed_runs = db::runs::list_job_run_summaries(&conn, None, Some("failed"), None, None, None)
-        .await
-        .unwrap();
+    let failed_runs =
+        db::runs::list_job_run_summaries(&conn, None, Some("failed"), None, None, None)
+            .await
+            .unwrap();
     assert_eq!(failed_runs.len(), 1);
 
     // Filter by both
@@ -823,7 +826,10 @@ async fn prune_runs_older_than_deletes_old() {
     // Output chunks of the stale run must go too.
     let mut writer = db::output::OutputWriter::new(&stale_id, 1 << 20);
     writer
-        .append(&conn, &[(db::output::OutputStream::Stdout, b"old output".to_vec())])
+        .append(
+            &conn,
+            &[(db::output::OutputStream::Stdout, b"old output".to_vec())],
+        )
         .await
         .unwrap();
 
@@ -854,7 +860,10 @@ async fn prune_runs_older_than_deletes_old() {
     assert_eq!(remaining[0].id, fresh_id);
 
     let mut rows = conn
-        .query("SELECT COUNT(*) FROM run_output WHERE run_id = ?1", [stale_id.as_str()])
+        .query(
+            "SELECT COUNT(*) FROM run_output WHERE run_id = ?1",
+            [stale_id.as_str()],
+        )
         .await
         .unwrap();
     let chunks: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();

@@ -225,8 +225,8 @@ async fn poll_once(
     emit: bool,
 ) -> anyhow::Result<Vec<Event>> {
     let conn = db.connect().await?;
-    let since = (chrono::Utc::now() - RECENT_WINDOW)
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let since =
+        (chrono::Utc::now() - RECENT_WINDOW).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut events = Vec::new();
 
     let runs = fetch_runs(&conn, &since, &state.active_run_ids()).await?;

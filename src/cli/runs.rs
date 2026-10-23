@@ -392,12 +392,7 @@ async fn runs_show(config: &Config, run_id: &str) -> anyhow::Result<()> {
             eprintln!("(daemon not reachable, reading directly from database)");
             let database = db::Database::new(&config.db_path).await?;
             let conn = database.connect().await?;
-            match db::runs::get_job_run_with_output(
-                &conn,
-                run_id,
-                db::output::MAX_LOG_LIMIT,
-            )
-            .await
+            match db::runs::get_job_run_with_output(&conn, run_id, db::output::MAX_LOG_LIMIT).await
             {
                 Ok(run) => {
                     let json_run = serde_json::json!({

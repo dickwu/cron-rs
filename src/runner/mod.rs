@@ -12,8 +12,8 @@ use tracing::{error, info, warn};
 use crate::db;
 use crate::db::helpers::now_timestamp;
 use crate::db::output::{max_output_bytes, OutputWriter};
-use executor::{OutputEvent, OutputSender, OutputStream};
 use crate::models::{ConcurrencyPolicy, HookType, JobRun, JobRunStatus};
+use executor::{OutputEvent, OutputSender, OutputStream};
 
 /// Run a task by ID. This is the entry point called by the systemd service unit.
 /// Returns the final exit code (0 for success, 1 for failure/timeout).
@@ -193,8 +193,7 @@ pub async fn run_task(task_id: &str, task_name: &str, db_path: &str) -> anyhow::
         }
 
         let result =
-            executor::execute_command(&task.command, task.timeout_secs, Some(out_tx.clone()))
-                .await;
+            executor::execute_command(&task.command, task.timeout_secs, Some(out_tx.clone())).await;
         job_run.attempt = attempt;
 
         let failure = match result {
@@ -472,7 +471,9 @@ async fn run_hooks_by_type(
             "Running {} hooks",
             hook_type
         );
-        if let Err(e) = hooks::execute_hooks(&matched_hooks, job_run_id, db_path, &ctx.env(&hook_type)).await {
+        if let Err(e) =
+            hooks::execute_hooks(&matched_hooks, job_run_id, db_path, &ctx.env(&hook_type)).await
+        {
             warn!(
                 task_name = %task_name,
                 "Error executing {} hooks: {}",

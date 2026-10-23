@@ -119,11 +119,7 @@ impl From<HookRun> for HookRunResponse {
 // --- Helpers ---
 
 fn bad_request(msg: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({"error": msg.into()})),
-    )
-        .into_response()
+    (StatusCode::BAD_REQUEST, Json(json!({"error": msg.into()}))).into_response()
 }
 
 fn internal(context: &str, e: impl std::fmt::Display) -> Response {
@@ -137,21 +133,37 @@ fn internal(context: &str, e: impl std::fmt::Display) -> Response {
 
 fn db_error(context: &str, e: DbError, not_found: &str) -> Response {
     match e {
-        DbError::NotFound => (StatusCode::NOT_FOUND, Json(json!({"error": not_found}))).into_response(),
+        DbError::NotFound => {
+            (StatusCode::NOT_FOUND, Json(json!({"error": not_found}))).into_response()
+        }
         DbError::InvalidInput(msg) => bad_request(msg),
         other => internal(context, other),
     }
 }
 
-async fn list_runs_inner(state: &AppState, task_id: Option<&str>, query: &ListRunsQuery) -> Response {
-    let status = match query.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+async fn list_runs_inner(
+    state: &AppState,
+    task_id: Option<&str>,
+    query: &ListRunsQuery,
+) -> Response {
+    let status = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(s) => match s.parse::<JobRunStatus>() {
             Ok(_) => Some(s),
             Err(e) => return bad_request(e),
         },
         None => None,
     };
-    let cutoff = match query.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let cutoff = match query
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(s) => match since_cutoff(s) {
             Some(c) => Some(c),
             None => {
@@ -200,7 +212,12 @@ async fn list_runs_inner(state: &AppState, task_id: Option<&str>, query: &ListRu
         };
     }
 
-    let cursor: Option<RunCursor> = match query.before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let cursor: Option<RunCursor> = match query
+        .before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(b) => match db::runs::resolve_cursor(&conn, b).await {
             Ok(c) => Some(c),
             Err(e) => return db_error("Failed to resolve cursor", e, "Run not found"),
@@ -213,7 +230,9 @@ async fn list_runs_inner(state: &AppState, task_id: Option<&str>, query: &ListRu
         started_after: cutoff.as_deref(),
     };
     match db::runs::list_run_page(&conn, filter, cursor.as_ref(), limit).await {
-        Ok((runs, next_cursor)) => (StatusCode::OK, Json(RunPage { runs, next_cursor })).into_response(),
+        Ok((runs, next_cursor)) => {
+            (StatusCode::OK, Json(RunPage { runs, next_cursor })).into_response()
+        }
         Err(e) => internal("Failed to list runs", e),
     }
 }
@@ -301,7 +320,16 @@ pub async fn get_run_log(
         Ok(c) => c,
         Err(e) => return internal("Database connection error", e),
     };
-    match read_log(&conn, &id, query.stream, query.offset, query.limit, query.tail).await {
+    match read_log(
+        &conn,
+        &id,
+        query.stream,
+        query.offset,
+        query.limit,
+        query.tail,
+    )
+    .await
+    {
         Ok(slice) => (
             StatusCode::OK,
             [(header::CACHE_CONTROL, "no-store")],
@@ -352,7 +380,16 @@ pub async fn download_run_log(
                 return;
             }
             requested = slice.next_offset;
-            slice = match read_log(&conn, &run_id, stream_kind, Some(requested), Some(MAX_LOG_LIMIT), None).await {
+            slice = match read_log(
+                &conn,
+                &run_id,
+                stream_kind,
+                Some(requested),
+                Some(MAX_LOG_LIMIT),
+                None,
+            )
+            .await
+            {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
@@ -365,7 +402,9 @@ pub async fn download_run_log(
     let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
     let filename = format!(
         "attachment; filename=\"run-{}-{}.log\"",
-        id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>(),
+        id.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect::<String>(),
         match stream_kind {
             LogStream::Stdout => "stdout",
             LogStream::Stderr => "stderr",
