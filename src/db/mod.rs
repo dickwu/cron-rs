@@ -67,6 +67,14 @@ async fn pragma(conn: &libsql::Connection, sql: &str) -> anyhow::Result<()> {
 
 struct DatabaseInner {
     db: libsql::Database,
+    /// A connection held open for the lifetime of the process once
+    /// migrations have run. SQLite checkpoints the whole WAL under an
+    /// exclusive lock when the *last* connection closes; with per-request
+    /// connections that happened at random moments and, after a large write
+    /// burst (upgrade conversion), blocked every reader for over a minute.
+    /// Keeping one connection open leaves checkpointing to the non-blocking
+    /// passive auto-checkpoint.
+    keepalive: std::sync::OnceLock<libsql::Connection>,
 }
 
 #[derive(Clone)]
@@ -97,7 +105,10 @@ impl Database {
         }
         let db = libsql::Builder::new_local(path_str).build().await?;
         Ok(Database {
-            inner: Arc::new(DatabaseInner { db }),
+            inner: Arc::new(DatabaseInner {
+                db,
+                keepalive: std::sync::OnceLock::new(),
+            }),
         })
     }
 
@@ -115,6 +126,10 @@ impl Database {
         pragma(&conn, "PRAGMA busy_timeout=5000").await?;
         pragma(&conn, "PRAGMA journal_mode=WAL").await?;
         pragma(&conn, "PRAGMA foreign_keys=ON").await?;
+        // Truncate the -wal file back to 64 MiB whenever it is reset, so a
+        // one-off burst (migration, legacy conversion) does not leave a
+        // multi-GB file behind.
+        pragma(&conn, "PRAGMA journal_size_limit=67108864").await?;
         Ok(conn)
     }
 
@@ -149,6 +164,7 @@ impl Database {
         )
         .await?;
 
+        let mut applied_any = false;
         for (name, sql) in MIGRATIONS {
             // Check if this migration has already been applied
             let mut rows = conn
@@ -176,8 +192,25 @@ impl Database {
             let result = apply_migration(&conn, name, sql).await;
             pragma(&conn, "PRAGMA foreign_keys=ON").await?;
             result?;
+            applied_any = true;
 
             info!("Migration '{}' applied successfully", name);
+        }
+
+        // A table-rebuilding migration on a large database leaves a WAL as
+        // big as the table. Fold it back now, before the daemon serves
+        // requests; otherwise the checkpoint happens whenever the last
+        // connection closes and blocks readers ("database is locked") for as
+        // long as it takes to copy gigabytes.
+        if applied_any {
+            pragma(&conn, "PRAGMA wal_checkpoint(TRUNCATE)").await?;
+        }
+
+        if self.inner.keepalive.get().is_none() {
+            let keep = self.connect().await?;
+            // A read puts the connection into WAL mode (shared lock held).
+            pragma(&keep, "SELECT 1 FROM sqlite_master LIMIT 1").await?;
+            let _ = self.inner.keepalive.set(keep);
         }
 
         Ok(())

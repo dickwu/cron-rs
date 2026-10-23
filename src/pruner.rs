@@ -17,7 +17,7 @@ pub fn spawn(db: Arc<Database>) {
 /// Runs converted per batch by [`spawn_legacy_output_conversion`].
 const LEGACY_BATCH: i64 = 50;
 
-/// Background, incremental conversion of pre-0.2.0 inline run output into
+/// Background, incremental conversion of pre-0.1.6 inline run output into
 /// `run_output` chunks (see [`db::output::convert_legacy_batch`]). Done in
 /// small batches after startup instead of inside migration 010 so upgrading a
 /// large database does not block the daemon for minutes; reads work the whole
@@ -26,13 +26,23 @@ pub fn spawn_legacy_output_conversion(db: Arc<Database>) {
     tokio::spawn(async move {
         let mut total = 0usize;
         let mut failures = 0u32;
+        // One connection for the whole conversion (reconnected only after an
+        // error): closing the last connection to a WAL database checkpoints
+        // it under an exclusive lock.
+        let mut conn: Option<libsql::Connection> = None;
         loop {
-            let step = match db.connect().await {
-                Ok(conn) => db::output::convert_legacy_batch(&conn, LEGACY_BATCH)
+            if conn.is_none() {
+                conn = db.connect().await.map_err(|e| warn!("{e:#}")).ok();
+            }
+            let step = match &conn {
+                Some(c) => db::output::convert_legacy_batch(c, LEGACY_BATCH)
                     .await
                     .map_err(anyhow::Error::from),
-                Err(e) => Err(e),
+                None => Err(anyhow::anyhow!("cannot connect")),
             };
+            if step.is_err() {
+                conn = None;
+            }
             match step {
                 Ok(0) => break,
                 Ok(n) => {
@@ -57,7 +67,7 @@ pub fn spawn_legacy_output_conversion(db: Arc<Database>) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         if total > 0 {
-            info!("converted {} pre-0.2.0 run(s) to chunked output", total);
+            info!("converted {} pre-0.1.6 run(s) to chunked output", total);
         }
     });
 }
