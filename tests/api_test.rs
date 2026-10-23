@@ -334,7 +334,48 @@ async fn login_route_serves_exported_login_page() {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body = String::from_utf8(bytes.to_vec()).unwrap();
-    assert!(body.contains("Sign In"));
+    // Case-insensitive: the web export's copy has changed between "Sign In"/"Sign in".
+    assert!(body.to_lowercase().contains("sign in"));
+
+    cleanup_db(&path);
+}
+
+#[cfg(feature = "embed-web")]
+#[tokio::test]
+async fn embedded_assets_have_etag_and_honor_if_none_match() {
+    let (app, path, _mock) = setup_app().await;
+
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()[http::header::CACHE_CONTROL], "no-cache");
+    let etag = first.headers()[http::header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(etag.starts_with('"') && etag.len() > 10);
+
+    let second = app
+        .oneshot(
+            Request::builder()
+                .uri("/login")
+                .header(http::header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+    let bytes = second.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes.is_empty());
 
     cleanup_db(&path);
 }
