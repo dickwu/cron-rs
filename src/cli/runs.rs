@@ -319,9 +319,15 @@ async fn runs_list(
                 None
             };
 
-            let runs =
-                db::runs::list_job_runs(&conn, task_id_filter, status, None, Some(limit), Some(0))
-                    .await?;
+            let runs = db::runs::list_job_run_summaries(
+                &conn,
+                task_id_filter,
+                status,
+                None,
+                Some(limit),
+                Some(0),
+            )
+            .await?;
             let json_runs: Vec<serde_json::Value> = runs
                 .iter()
                 .map(|r| {
@@ -331,8 +337,6 @@ async fn runs_list(
                         "started_at": r.started_at,
                         "finished_at": r.finished_at,
                         "exit_code": r.exit_code,
-                        "stdout": r.stdout,
-                        "stderr": r.stderr,
                         "status": r.status.to_string(),
                         "attempt": r.attempt,
                         "duration_ms": r.duration_ms,
@@ -388,7 +392,13 @@ async fn runs_show(config: &Config, run_id: &str) -> anyhow::Result<()> {
             eprintln!("(daemon not reachable, reading directly from database)");
             let database = db::Database::new(&config.db_path).await?;
             let conn = database.connect().await?;
-            match db::runs::get_job_run_by_id(&conn, run_id).await {
+            match db::runs::get_job_run_with_output(
+                &conn,
+                run_id,
+                db::output::MAX_LOG_LIMIT,
+            )
+            .await
+            {
                 Ok(run) => {
                     let json_run = serde_json::json!({
                         "id": run.id,

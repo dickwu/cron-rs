@@ -68,11 +68,21 @@ pub struct JobRunSummary {
     pub status: JobRunStatus,
     pub attempt: i32,
     pub duration_ms: Option<i64>,
+    /// Total bytes the run wrote to stdout / stderr (including any bytes later
+    /// dropped by the CRON_RS_MAX_OUTPUT_BYTES head+tail cap).
+    #[serde(default)]
+    pub stdout_bytes: i64,
+    #[serde(default)]
+    pub stderr_bytes: i64,
+    /// True when part of the output was dropped by the output cap.
+    #[serde(default)]
+    pub output_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HookRunStatus {
+    Running,
     Success,
     Failed,
     Timeout,
@@ -81,6 +91,7 @@ pub enum HookRunStatus {
 impl std::fmt::Display for HookRunStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            HookRunStatus::Running => write!(f, "running"),
             HookRunStatus::Success => write!(f, "success"),
             HookRunStatus::Failed => write!(f, "failed"),
             HookRunStatus::Timeout => write!(f, "timeout"),
@@ -93,6 +104,7 @@ impl FromStr for HookRunStatus {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
+            "running" => Ok(HookRunStatus::Running),
             "success" => Ok(HookRunStatus::Success),
             "failed" => Ok(HookRunStatus::Failed),
             "timeout" => Ok(HookRunStatus::Timeout),

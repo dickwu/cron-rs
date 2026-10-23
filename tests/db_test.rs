@@ -196,7 +196,7 @@ async fn t40_cascade_deletes() {
     assert!(hooks.is_empty(), "Hooks should be deleted by CASCADE");
 
     // Verify job runs are deleted
-    let runs = db::runs::list_job_runs(&conn, Some(&created_task.id), None, None, None, None)
+    let runs = db::runs::list_job_run_summaries(&conn, Some(&created_task.id), None, None, None, None)
         .await
         .unwrap();
     assert!(runs.is_empty(), "Job runs should be deleted by CASCADE");
@@ -613,7 +613,8 @@ async fn run_crud_update_job_run() {
         .unwrap();
     assert_eq!(fetched.status, JobRunStatus::Success);
     assert_eq!(fetched.exit_code, Some(0));
-    assert_eq!(fetched.stdout, "hello world");
+    // Output is owned by OutputWriter; a status update never touches it.
+    assert_eq!(fetched.stdout, "");
     assert_eq!(fetched.duration_ms, Some(500));
 
     cleanup_db(&path);
@@ -665,32 +666,32 @@ async fn run_crud_list_with_filters() {
     db::runs::create_job_run(&conn, &run).await.unwrap();
 
     // All runs
-    let all = db::runs::list_job_runs(&conn, None, None, None, None, None)
+    let all = db::runs::list_job_run_summaries(&conn, None, None, None, None, None)
         .await
         .unwrap();
     assert_eq!(all.len(), 3);
 
     // Filter by task_id
-    let task1_runs = db::runs::list_job_runs(&conn, Some(&task1.id), None, None, None, None)
+    let task1_runs = db::runs::list_job_run_summaries(&conn, Some(&task1.id), None, None, None, None)
         .await
         .unwrap();
     assert_eq!(task1_runs.len(), 2);
 
     // Filter by status
-    let failed_runs = db::runs::list_job_runs(&conn, None, Some("failed"), None, None, None)
+    let failed_runs = db::runs::list_job_run_summaries(&conn, None, Some("failed"), None, None, None)
         .await
         .unwrap();
     assert_eq!(failed_runs.len(), 1);
 
     // Filter by both
     let task1_success =
-        db::runs::list_job_runs(&conn, Some(&task1.id), Some("success"), None, None, None)
+        db::runs::list_job_run_summaries(&conn, Some(&task1.id), Some("success"), None, None, None)
             .await
             .unwrap();
     assert_eq!(task1_success.len(), 1);
 
     // Limit
-    let limited = db::runs::list_job_runs(&conn, None, None, None, Some(2), None)
+    let limited = db::runs::list_job_run_summaries(&conn, None, None, None, Some(2), None)
         .await
         .unwrap();
     assert_eq!(limited.len(), 2);
@@ -760,7 +761,7 @@ async fn run_crud_stuck_runs_and_mark_crashed() {
         assert!(!db::runs::mark_run_crashed(&conn, &run.id).await.unwrap());
     }
 
-    let all_runs = db::runs::list_job_runs(&conn, Some(&task.id), None, None, None, None)
+    let all_runs = db::runs::list_job_run_summaries(&conn, Some(&task.id), None, None, None, None)
         .await
         .unwrap();
     let crashed = all_runs
@@ -813,17 +814,27 @@ async fn prune_runs_older_than_deletes_old() {
     let stale_id = uuid::Uuid::new_v4().to_string();
     conn.execute(
         "INSERT INTO job_runs (id, task_id, started_at, finished_at, exit_code, stdout, stderr, status, attempt, duration_ms)
-         VALUES (?1, ?2, datetime('now', '-100 days'), datetime('now', '-100 days'), 0, '', '', 'success', 1, 1)",
+         VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-100 days'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-100 days'), 0, '', '', 'success', 1, 1)",
         libsql::params![stale_id.clone(), task.id.clone()],
     )
     .await
     .unwrap();
 
-    // Insert a recent run (1 day ago) that must survive.
+    // Output chunks of the stale run must go too.
+    let mut writer = db::output::OutputWriter::new(&stale_id, 1 << 20);
+    writer
+        .append(&conn, &[(db::output::OutputStream::Stdout, b"old output".to_vec())])
+        .await
+        .unwrap();
+
+    // A run 29.5 days old (RFC 3339, like everything the app writes) is
+    // inside a 30-day window and must survive. With the old
+    // `datetime('now', ...)` comparison the `T` separator made same-day
+    // boundary rows compare wrongly.
     let fresh_id = uuid::Uuid::new_v4().to_string();
     conn.execute(
         "INSERT INTO job_runs (id, task_id, started_at, finished_at, exit_code, stdout, stderr, status, attempt, duration_ms)
-         VALUES (?1, ?2, datetime('now', '-1 days'), datetime('now', '-1 days'), 0, '', '', 'success', 1, 1)",
+         VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-708 hours'), NULL, 0, '', '', 'success', 1, 1)",
         libsql::params![fresh_id.clone(), task.id.clone()],
     )
     .await
@@ -836,11 +847,18 @@ async fn prune_runs_older_than_deletes_old() {
     let deleted = db::runs::prune_runs_older_than(&conn, 30).await.unwrap();
     assert_eq!(deleted, 1);
 
-    let remaining = db::runs::list_job_runs(&conn, Some(&task.id), None, None, None, None)
+    let remaining = db::runs::list_job_run_summaries(&conn, Some(&task.id), None, None, None, None)
         .await
         .unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, fresh_id);
+
+    let mut rows = conn
+        .query("SELECT COUNT(*) FROM run_output WHERE run_id = ?1", [stale_id.as_str()])
+        .await
+        .unwrap();
+    let chunks: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+    assert_eq!(chunks, 0, "pruning must delete output chunks");
 
     cleanup_db(&path);
 }

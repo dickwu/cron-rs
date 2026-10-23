@@ -1,5 +1,6 @@
 pub mod helpers;
 pub mod hooks;
+pub mod output;
 pub mod runs;
 pub mod settings;
 pub mod tasks;
@@ -43,7 +44,26 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "008_job_runs_status_index",
         include_str!("../../migrations/008_job_runs_status_index.sql"),
     ),
+    (
+        "009_hook_runs_running_status",
+        include_str!("../../migrations/009_hook_runs_running_status.sql"),
+    ),
+    (
+        "010_run_output_chunks",
+        include_str!("../../migrations/010_run_output_chunks.sql"),
+    ),
+    (
+        "011_job_runs_keyset_indexes",
+        include_str!("../../migrations/011_job_runs_keyset_indexes.sql"),
+    ),
 ];
+
+/// Run a PRAGMA (which may return a row) and discard its result.
+async fn pragma(conn: &libsql::Connection, sql: &str) -> anyhow::Result<()> {
+    let mut rows = conn.query(sql, ()).await?;
+    while rows.next().await?.is_some() {}
+    Ok(())
+}
 
 struct DatabaseInner {
     db: libsql::Database,
@@ -75,15 +95,16 @@ impl Database {
     }
 
     /// Get a connection to the database.
-    /// Enables WAL mode and sets busy_timeout=5000ms on each new connection.
+    /// Enables WAL mode, sets busy_timeout=5000ms and turns on foreign key
+    /// enforcement (SQLite defaults it to off per connection, which silently
+    /// disabled every `ON DELETE CASCADE` in the schema).
     pub async fn connect(&self) -> anyhow::Result<libsql::Connection> {
         let conn = self.inner.db.connect()?;
         // Use query for PRAGMAs that return rows (libsql execute() errors on statements
         // that return rows). Consume result rows to complete each statement.
-        let mut rows = conn.query("PRAGMA journal_mode=WAL", ()).await?;
-        let _ = rows.next().await;
-        let mut rows = conn.query("PRAGMA busy_timeout=5000", ()).await?;
-        let _ = rows.next().await;
+        pragma(&conn, "PRAGMA journal_mode=WAL").await?;
+        pragma(&conn, "PRAGMA busy_timeout=5000").await?;
+        pragma(&conn, "PRAGMA foreign_keys=ON").await?;
         Ok(conn)
     }
 
@@ -92,6 +113,22 @@ impl Database {
     /// applies any migrations that haven't been run yet.
     pub async fn run_migrations(&self) -> anyhow::Result<()> {
         let conn = self.connect().await?;
+
+        // A brand-new database gets incremental auto-vacuum so the pruner can
+        // hand freed pages (deleted run output) back to the filesystem. This
+        // must be set before the first table is created; existing databases
+        // keep their mode and simply reuse freed pages.
+        let mut rows = conn
+            .query("SELECT COUNT(*) FROM sqlite_master", ())
+            .await?;
+        let table_count = match rows.next().await? {
+            Some(row) => row.get::<i64>(0)?,
+            None => 0,
+        };
+        drop(rows);
+        if table_count == 0 {
+            pragma(&conn, "PRAGMA auto_vacuum=INCREMENTAL").await?;
+        }
 
         // Ensure the _migrations table exists
         conn.execute(
@@ -123,15 +160,51 @@ impl Database {
             }
 
             info!("Applying migration '{}'...", name);
-            conn.execute_batch(sql).await?;
-
-            // Record the migration
-            conn.execute("INSERT INTO _migrations (name) VALUES (?1)", [*name])
-                .await?;
+            // Table rebuilds need foreign keys off (the PRAGMA is a no-op
+            // inside a transaction, so toggle it around the transaction), and
+            // each migration plus its _migrations row commits atomically so a
+            // failure halfway can never leave a half-applied schema behind.
+            pragma(&conn, "PRAGMA foreign_keys=OFF").await?;
+            let result = apply_migration(&conn, name, sql).await;
+            pragma(&conn, "PRAGMA foreign_keys=ON").await?;
+            result?;
 
             info!("Migration '{}' applied successfully", name);
         }
 
         Ok(())
+    }
+}
+
+async fn apply_migration(conn: &libsql::Connection, name: &str, sql: &str) -> anyhow::Result<()> {
+    conn.execute("BEGIN IMMEDIATE", ()).await?;
+    let result: anyhow::Result<()> = async {
+        conn.execute_batch(sql).await?;
+        conn.execute("INSERT INTO _migrations (name) VALUES (?1)", [name])
+            .await?;
+        // Refuse to commit a migration that leaves dangling references.
+        // Only enforced from 009 on: earlier migrations ran on databases
+        // where foreign keys were never enforced and may hold orphans that
+        // 009 cleans up.
+        if name < "009" {
+            return Ok(());
+        }
+        let mut rows = conn.query("PRAGMA foreign_key_check", ()).await?;
+        if let Some(row) = rows.next().await? {
+            let table = row.get::<String>(0).unwrap_or_default();
+            anyhow::bail!("migration {name} left foreign key violations in {table}");
+        }
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            conn.execute("COMMIT", ()).await?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e.context(format!("migration {name} failed and was rolled back")))
+        }
     }
 }

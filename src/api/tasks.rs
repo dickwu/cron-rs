@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use tracing::{error, info};
 
-use super::{hooks::HookResponse, runs::RunSummaryResponse, AppState};
+use super::{hooks::HookResponse, AppState};
 use crate::db;
 use crate::db::helpers::DbError;
 use crate::models::task::ConcurrencyPolicy;
@@ -139,7 +139,7 @@ impl From<Task> for TaskSummaryResponse {
 pub struct TaskDetailResponse {
     pub task: TaskResponse,
     pub hooks: Vec<HookResponse>,
-    pub runs: Vec<RunSummaryResponse>,
+    pub runs: Vec<crate::models::JobRunSummary>,
 }
 
 const TASK_DETAIL_RUN_LIMIT: i64 = 50;
@@ -450,7 +450,7 @@ pub async fn get_task_detail(
     )
     .await
     {
-        Ok(runs) => runs.into_iter().map(RunSummaryResponse::from).collect(),
+        Ok(runs) => runs,
         Err(e) => {
             error!("Failed to list task runs: {}", e);
             return (

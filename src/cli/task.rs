@@ -820,16 +820,16 @@ pub async fn show_status(config: &Config) -> anyhow::Result<()> {
             let tasks = db::tasks::list(&conn).await.unwrap_or_default();
             let enabled_count = tasks.iter().filter(|t| t.enabled).count();
 
-            let failures =
-                db::runs::list_job_runs(&conn, None, Some("failed"), None, Some(1000), Some(0))
-                    .await
-                    .unwrap_or_default();
+            // started_at is RFC 3339 (UTC, `Z`), so compare in that format.
             let cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
-            let cutoff_str = cutoff.format("%Y-%m-%d %H:%M:%S").to_string();
-            let recent_failures = failures
+            let cutoff_str = cutoff.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let recent_failures: i64 = db::runs::status_counts_since(&conn, Some(&cutoff_str))
+                .await
+                .unwrap_or_default()
                 .iter()
-                .filter(|r| r.started_at >= cutoff_str)
-                .count();
+                .filter(|(s, _)| matches!(s.as_str(), "failed" | "timeout" | "crashed"))
+                .map(|(_, n)| n)
+                .sum();
 
             println!("=== cron-rs status ===");
             println!("  Tasks:              {}", tasks.len());

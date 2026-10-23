@@ -1,4 +1,4 @@
-use crate::db::helpers::{new_uuid, now_timestamp, DbError, FromRow};
+use crate::db::helpers::{new_uuid, now_timestamp, DbError, FromRow, RUN_SUMMARY_COLUMNS};
 use crate::models::{HookRun, JobRun, JobRunSummary};
 use libsql::Connection;
 
@@ -27,7 +27,9 @@ fn opt_string_to_value(v: &Option<String>) -> libsql::Value {
 }
 
 /// Insert a new job run.
-/// Generates an id and started_at if they are empty.
+/// Generates an id and started_at if they are empty. New runs store their
+/// output in `run_output` chunks (`output_chunked = 1`); the legacy
+/// `stdout`/`stderr` columns are only written if the caller fills them.
 pub async fn create_job_run(conn: &Connection, run: &JobRun) -> Result<JobRun, DbError> {
     let id = if run.id.is_empty() {
         new_uuid()
@@ -42,8 +44,9 @@ pub async fn create_job_run(conn: &Connection, run: &JobRun) -> Result<JobRun, D
     };
 
     conn.execute(
-        "INSERT INTO job_runs (id, task_id, started_at, finished_at, exit_code, stdout, stderr, status, attempt, duration_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO job_runs (id, task_id, started_at, finished_at, exit_code, stdout, stderr, status, attempt, duration_ms,
+                               stdout_bytes, stderr_bytes, output_chunked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         libsql::params![
             id.clone(),
             run.task_id.clone(),
@@ -54,7 +57,10 @@ pub async fn create_job_run(conn: &Connection, run: &JobRun) -> Result<JobRun, D
             run.stderr.clone(),
             run.status.to_string(),
             run.attempt,
-            opt_i64_to_value(run.duration_ms)
+            opt_i64_to_value(run.duration_ms),
+            run.stdout.len() as i64,
+            run.stderr.len() as i64,
+            (run.stdout.is_empty() && run.stderr.is_empty()) as i64
         ],
     )
     .await?;
@@ -62,7 +68,9 @@ pub async fn create_job_run(conn: &Connection, run: &JobRun) -> Result<JobRun, D
     get_job_run_by_id(conn, &id).await
 }
 
-/// Get a job run by its id.
+/// Get a job run by its id, including the legacy inline output columns.
+/// For runs created by >= 0.2.0 those columns are empty; use
+/// [`crate::db::output::read_log`] to read output.
 pub async fn get_job_run_by_id(conn: &Connection, id: &str) -> Result<JobRun, DbError> {
     let mut rows = conn
         .query(
@@ -78,37 +86,36 @@ pub async fn get_job_run_by_id(conn: &Connection, id: &str) -> Result<JobRun, Db
     }
 }
 
-/// List job runs with optional filters.
-/// Filters: task_id, status, started_after (RFC 3339, inclusive). `limit` and
-/// `offset` are still honoured for pagination — but when `started_after` is set
-/// the SQL `WHERE started_at >= ?` (using `idx_job_runs_started_at`) is the real
-/// gate, so callers can pass a generous limit instead of paging by row count.
-pub async fn list_job_runs(
+/// Get a run including (at most) the last `cap` bytes of each output stream,
+/// whether stored in `run_output` chunks or legacy inline columns.
+pub async fn get_job_run_with_output(
     conn: &Connection,
-    task_id: Option<&str>,
-    status: Option<&str>,
-    started_after: Option<&str>,
-    limit: Option<i64>,
-    offset: Option<i64>,
-) -> Result<Vec<JobRun>, DbError> {
-    let (sql, params) = build_runs_query(
-        "id, task_id, started_at, finished_at, exit_code, stdout, stderr, status, attempt, duration_ms",
-        task_id,
-        status,
-        started_after,
-        limit,
-        offset,
-    );
-
-    let mut rows = conn.query(&sql, params).await?;
-    let mut runs = Vec::new();
-    while let Some(row) = rows.next().await? {
-        runs.push(JobRun::from_row(&row)?);
-    }
-    Ok(runs)
+    id: &str,
+    cap: i64,
+) -> Result<JobRun, DbError> {
+    use crate::db::output::{read_log, LogStream};
+    let mut run = get_job_run_by_id(conn, id).await?;
+    run.stdout = read_log(conn, id, LogStream::Stdout, None, Some(cap), Some(cap))
+        .await?
+        .data;
+    run.stderr = read_log(conn, id, LogStream::Stderr, None, Some(cap), Some(cap))
+        .await?
+        .data;
+    Ok(run)
 }
 
-/// List job runs without stdout/stderr payloads.
+/// Get a run's metadata (no output).
+pub async fn get_job_run_summary(conn: &Connection, id: &str) -> Result<JobRunSummary, DbError> {
+    let sql = format!("SELECT {RUN_SUMMARY_COLUMNS} FROM job_runs WHERE id = ?1");
+    let mut rows = conn.query(&sql, [id]).await?;
+    match rows.next().await? {
+        Some(row) => JobRunSummary::from_row(&row),
+        None => Err(DbError::NotFound),
+    }
+}
+
+/// List job runs without output payloads (offset pagination; used by the
+/// dashboard and task detail which only need the first page).
 pub async fn list_job_run_summaries(
     conn: &Connection,
     task_id: Option<&str>,
@@ -117,14 +124,17 @@ pub async fn list_job_run_summaries(
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> Result<Vec<JobRunSummary>, DbError> {
-    let (sql, params) = build_runs_query(
-        "id, task_id, started_at, finished_at, exit_code, status, attempt, duration_ms",
+    let filter = RunFilter {
         task_id,
         status,
         started_after,
-        limit,
-        offset,
-    );
+    };
+    let (mut sql, mut params) = filter.where_clause();
+    sql.push_str(" ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?");
+    params.push(libsql::Value::Integer(
+        limit.unwrap_or(if started_after.is_some() { 50_000 } else { 100 }),
+    ));
+    params.push(libsql::Value::Integer(offset.unwrap_or(0).max(0)));
 
     let mut rows = conn.query(&sql, params).await?;
     let mut runs = Vec::new();
@@ -134,57 +144,125 @@ pub async fn list_job_run_summaries(
     Ok(runs)
 }
 
-fn build_runs_query(
-    columns: &str,
-    task_id: Option<&str>,
-    status: Option<&str>,
-    started_after: Option<&str>,
-    limit: Option<i64>,
-    offset: Option<i64>,
-) -> (String, Vec<libsql::Value>) {
-    let mut sql = format!("SELECT {columns} FROM job_runs WHERE 1=1");
-    let mut params: Vec<libsql::Value> = Vec::new();
-    if let Some(tid) = task_id {
-        sql.push_str(" AND task_id = ?");
-        params.push(libsql::Value::Text(tid.to_string()));
-    }
-    if let Some(st) = status {
-        sql.push_str(" AND status = ?");
-        params.push(libsql::Value::Text(st.to_string()));
-    }
-    if let Some(after) = started_after {
-        sql.push_str(" AND started_at >= ?");
-        params.push(libsql::Value::Text(after.to_string()));
-    }
-    sql.push_str(" ORDER BY started_at DESC LIMIT ? OFFSET ?");
-    // When the date filter does the heavy lifting, the default cap is large
-    // enough to cover any realistic 30-day window without paging.
-    params.push(libsql::Value::Integer(
-        limit.unwrap_or(if started_after.is_some() { 50_000 } else { 100 }),
-    ));
-    params.push(libsql::Value::Integer(offset.unwrap_or(0)));
-    (sql, params)
+/// Filters shared by run list queries.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RunFilter<'a> {
+    pub task_id: Option<&'a str>,
+    pub status: Option<&'a str>,
+    /// Inclusive RFC 3339 lower bound on `started_at`.
+    pub started_after: Option<&'a str>,
 }
 
-/// Update an existing job run (status, exit_code, stdout, stderr, finished_at, duration_ms).
+impl RunFilter<'_> {
+    fn where_clause(&self) -> (String, Vec<libsql::Value>) {
+        let mut sql = format!("SELECT {RUN_SUMMARY_COLUMNS} FROM job_runs WHERE 1=1");
+        let mut params: Vec<libsql::Value> = Vec::new();
+        if let Some(tid) = self.task_id {
+            sql.push_str(" AND task_id = ?");
+            params.push(libsql::Value::Text(tid.to_string()));
+        }
+        if let Some(st) = self.status {
+            sql.push_str(" AND status = ?");
+            params.push(libsql::Value::Text(st.to_string()));
+        }
+        if let Some(after) = self.started_after {
+            sql.push_str(" AND started_at >= ?");
+            params.push(libsql::Value::Text(after.to_string()));
+        }
+        (sql, params)
+    }
+}
+
+/// Keyset cursor: the `(started_at, id)` of the last row of the previous page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunCursor {
+    /// Continue strictly after this row in `(started_at DESC, id DESC)` order.
+    After { started_at: String, id: String },
+    /// Only rows that started strictly before this RFC 3339 instant.
+    Before(String),
+}
+
+/// Resolve a `before=` value: an RFC 3339 timestamp, or a run id (whose
+/// `(started_at, id)` becomes the cursor). Unknown ids are `InvalidInput`.
+pub async fn resolve_cursor(conn: &Connection, before: &str) -> Result<RunCursor, DbError> {
+    let before = before.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(before) {
+        return Ok(RunCursor::Before(
+            dt.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ));
+    }
+    let mut rows = conn
+        .query("SELECT started_at FROM job_runs WHERE id = ?1", [before])
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(RunCursor::After {
+            started_at: row.get::<String>(0)?,
+            id: before.to_string(),
+        }),
+        None => Err(DbError::InvalidInput(format!(
+            "unknown cursor '{before}' (expected a run id or RFC 3339 timestamp)"
+        ))),
+    }
+}
+
+/// One page of runs in `(started_at DESC, id DESC)` order plus the cursor for
+/// the next page (`None` when this is the last page). Uses the
+/// `(…, started_at, id)` indexes so cost is O(limit) regardless of table size.
+pub async fn list_run_page(
+    conn: &Connection,
+    filter: RunFilter<'_>,
+    cursor: Option<&RunCursor>,
+    limit: i64,
+) -> Result<(Vec<JobRunSummary>, Option<String>), DbError> {
+    let limit = limit.max(1);
+    let (mut sql, mut params) = filter.where_clause();
+    match cursor {
+        Some(RunCursor::After { started_at, id }) => {
+            sql.push_str(" AND (started_at, id) < (?, ?)");
+            params.push(libsql::Value::Text(started_at.clone()));
+            params.push(libsql::Value::Text(id.clone()));
+        }
+        Some(RunCursor::Before(ts)) => {
+            sql.push_str(" AND started_at < ?");
+            params.push(libsql::Value::Text(ts.clone()));
+        }
+        None => {}
+    }
+    sql.push_str(" ORDER BY started_at DESC, id DESC LIMIT ?");
+    params.push(libsql::Value::Integer(limit + 1));
+
+    let mut rows = conn.query(&sql, params).await?;
+    let mut runs = Vec::new();
+    while let Some(row) = rows.next().await? {
+        runs.push(JobRunSummary::from_row(&row)?);
+    }
+    let next = if runs.len() as i64 > limit {
+        runs.truncate(limit as usize);
+        runs.last().map(|r| r.id.clone())
+    } else {
+        None
+    };
+    Ok((runs, next))
+}
+
+/// Update an existing job run's status/exit/timing fields. Output is written
+/// separately through [`crate::db::output::OutputWriter`] and never touched
+/// here, so a status update can't clobber streamed output.
 pub async fn update_job_run(conn: &Connection, run: &JobRun) -> Result<(), DbError> {
     let rows_changed = conn
         .execute(
             "UPDATE job_runs SET
                 status = ?2,
                 exit_code = ?3,
-                stdout = ?4,
-                stderr = ?5,
-                finished_at = ?6,
-                duration_ms = ?7,
-                attempt = ?8
+                finished_at = ?4,
+                duration_ms = ?5,
+                attempt = ?6
              WHERE id = ?1",
             libsql::params![
                 run.id.clone(),
                 run.status.to_string(),
                 opt_i32_to_value(run.exit_code),
-                run.stdout.clone(),
-                run.stderr.clone(),
                 opt_string_to_value(&run.finished_at),
                 opt_i64_to_value(run.duration_ms),
                 run.attempt
@@ -199,79 +277,55 @@ pub async fn update_job_run(conn: &Connection, run: &JobRun) -> Result<(), DbErr
     Ok(())
 }
 
-/// Update only the captured output of an in-flight run, so the dashboard can
-/// stream stdout/stderr live instead of seeing it only when the run finishes.
+/// RFC 3339 cutoff for "older than `days` days", in the same format as stored
+/// `started_at` values so the text comparison is exact.
+pub fn retention_cutoff(days: u32, now: chrono::DateTime<chrono::Utc>) -> String {
+    (now - chrono::Duration::days(days as i64)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Delete job_runs (with their output chunks and hook_runs) older than `days`
+/// days based on `started_at`. Returns the number of job_runs deleted. A
+/// `days` value of 0 is treated as "no retention" and deletes nothing.
 ///
-/// Guarded on status: once the runner writes the terminal status via
-/// [`update_job_run`], a late progress flush matches no rows and is a harmless
-/// no-op — it can never resurrect or truncate the authoritative final output.
-/// `retrying` is included so output keeps flowing across retry attempts.
-pub async fn update_job_run_output(
-    conn: &Connection,
-    id: &str,
-    stdout: &str,
-    stderr: &str,
-) -> Result<(), DbError> {
-    conn.execute(
-        "UPDATE job_runs SET stdout = ?2, stderr = ?3
-         WHERE id = ?1 AND status IN ('running', 'retrying')",
-        libsql::params![id, stdout, stderr],
-    )
-    .await?;
-    Ok(())
-}
-
-/// Get all running runs for a given task (for concurrency checks).
-#[allow(dead_code)]
-pub async fn get_running_runs_for_task(
-    conn: &Connection,
-    task_id: &str,
-) -> Result<Vec<JobRun>, DbError> {
-    let mut rows = conn
-        .query(
-            "SELECT id, task_id, started_at, finished_at, exit_code, stdout, stderr, status, attempt, duration_ms
-             FROM job_runs WHERE task_id = ?1 AND status IN ('running', 'retrying') ORDER BY started_at DESC",
-            [task_id],
-        )
-        .await?;
-
-    let mut runs = Vec::new();
-    while let Some(row) = rows.next().await? {
-        runs.push(JobRun::from_row(&row)?);
-    }
-    Ok(runs)
-}
-
-/// Delete job_runs (and their hook_runs) older than `days` days based on `started_at`.
-/// Returns the number of job_runs deleted. A `days` value of 0 is treated as
-/// "no retention" and deletes nothing.
+/// The cutoff is computed in Rust as RFC 3339 (`…T…Z`): comparing stored
+/// RFC 3339 text against SQLite's `datetime()` format (`… …`, space
+/// separator) was off by up to a day because `'T' > ' '`.
 pub async fn prune_runs_older_than(conn: &Connection, days: u32) -> Result<u64, DbError> {
     if days == 0 {
         return Ok(0);
     }
-    let modifier = format!("-{days} days");
+    let cutoff = retention_cutoff(days, chrono::Utc::now());
 
-    conn.execute(
-        "DELETE FROM hook_runs
-         WHERE job_run_id IN (
-             SELECT id FROM job_runs WHERE started_at < datetime('now', ?1)
-         )",
-        [modifier.clone()],
+    let tx = conn.transaction().await?;
+    tx.execute(
+        "DELETE FROM run_output
+         WHERE run_id IN (SELECT id FROM job_runs WHERE started_at < ?1)",
+        [cutoff.clone()],
     )
     .await?;
-
-    let deleted = conn
-        .execute(
-            "DELETE FROM job_runs WHERE started_at < datetime('now', ?1)",
-            [modifier],
-        )
+    tx.execute(
+        "DELETE FROM hook_runs
+         WHERE job_run_id IN (SELECT id FROM job_runs WHERE started_at < ?1)",
+        [cutoff.clone()],
+    )
+    .await?;
+    let deleted = tx
+        .execute("DELETE FROM job_runs WHERE started_at < ?1", [cutoff])
         .await?;
+    tx.commit().await?;
+
+    if deleted > 0 {
+        // Return freed pages to the OS when the database was created with
+        // auto_vacuum=INCREMENTAL (all databases created by >= 0.2.0); a
+        // no-op otherwise, where SQLite reuses the free pages instead.
+        if let Ok(mut rows) = conn.query("PRAGMA incremental_vacuum", ()).await {
+            while let Ok(Some(_)) = rows.next().await {}
+        }
+    }
 
     Ok(deleted)
 }
 
-/// Mark all orphaned runs (status 'running' or 'retrying') as 'crashed'.
-/// Returns the number of rows updated.
 /// Record the PID of the `cron-rs run` process executing a run, so the orphan
 /// sweep can tell a dead runner from a live one.
 pub async fn set_runner_pid(conn: &Connection, id: &str, pid: i64) -> Result<(), DbError> {
@@ -289,19 +343,17 @@ pub async fn set_runner_pid(conn: &Connection, id: &str, pid: i64) -> Result<(),
 pub async fn list_stuck_run_summaries(
     conn: &Connection,
 ) -> Result<Vec<(JobRunSummary, Option<i64>)>, DbError> {
-    let mut rows = conn
-        .query(
-            "SELECT id, task_id, started_at, finished_at, exit_code, status, attempt, duration_ms, runner_pid
-             FROM job_runs WHERE status IN ('running', 'retrying')
-             ORDER BY started_at ASC",
-            (),
-        )
-        .await?;
+    let sql = format!(
+        "SELECT {RUN_SUMMARY_COLUMNS}, runner_pid
+         FROM job_runs WHERE status IN ('running', 'retrying')
+         ORDER BY started_at ASC"
+    );
+    let mut rows = conn.query(&sql, ()).await?;
 
     let mut runs = Vec::new();
     while let Some(row) = rows.next().await? {
         let summary = JobRunSummary::from_row(&row)?;
-        let pid = row.get::<Option<i64>>(8)?;
+        let pid = row.get::<Option<i64>>(11)?;
         runs.push((summary, pid));
     }
     Ok(runs)
@@ -433,14 +485,14 @@ pub async fn list_failed_run_summaries(
     started_after: &str,
     limit: i64,
 ) -> Result<Vec<JobRunSummary>, DbError> {
+    let sql = format!(
+        "SELECT {RUN_SUMMARY_COLUMNS}
+         FROM job_runs
+         WHERE status IN ('failed', 'timeout', 'crashed') AND started_at >= ?1
+         ORDER BY started_at DESC LIMIT ?2"
+    );
     let mut rows = conn
-        .query(
-            "SELECT id, task_id, started_at, finished_at, exit_code, status, attempt, duration_ms
-             FROM job_runs
-             WHERE status IN ('failed', 'timeout', 'crashed') AND started_at >= ?1
-             ORDER BY started_at DESC LIMIT ?2",
-            libsql::params![started_after, limit],
-        )
+        .query(&sql, libsql::params![started_after, limit])
         .await?;
 
     let mut runs = Vec::new();
@@ -531,7 +583,6 @@ pub async fn update_hook_run(conn: &Connection, run: &HookRun) -> Result<(), DbE
 }
 
 /// List all hook runs for a given job run.
-#[allow(dead_code)]
 pub async fn list_hook_runs(conn: &Connection, job_run_id: &str) -> Result<Vec<HookRun>, DbError> {
     let mut rows = conn
         .query(

@@ -1076,114 +1076,310 @@ async fn t29_runs_list_with_filters() {
         db::runs::create_job_run(&conn, &run).await.unwrap();
     }
 
-    // List all runs
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(http::Method::GET)
-                .uri("/api/v1/runs")
-                .header(http::header::AUTHORIZATION, auth_header(&token))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let runs: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    // List all runs: paged object, never any output.
+    let page = get_json(&app, &token, "/api/v1/runs").await;
+    let runs = page["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 2);
-    assert!(runs[0].get("stdout").is_none());
-    assert!(runs[0].get("stderr").is_none());
+    assert!(page["next_cursor"].is_null());
+    for r in runs {
+        assert!(r.get("stdout").is_none());
+        assert!(r.get("stderr").is_none());
+        assert_eq!(r["stdout_bytes"].as_i64(), Some("large stdout payload".len() as i64));
+        assert_eq!(r["stderr_bytes"].as_i64(), Some("large stderr payload".len() as i64));
+    }
 
-    // Full output is available only when explicitly requested on list routes.
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(http::Method::GET)
-                .uri("/api/v1/runs?include_output=true")
-                .header(http::header::AUTHORIZATION, auth_header(&token))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    // include_output no longer inflates list responses.
+    let page = get_json(&app, &token, "/api/v1/runs?include_output=true").await;
+    assert!(page["runs"][0].get("stdout").is_none());
 
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let runs_with_output: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(runs_with_output.len(), 2);
-    assert_eq!(
-        runs_with_output[0]["stdout"].as_str().unwrap(),
-        "large stdout payload"
-    );
-    assert_eq!(
-        runs_with_output[0]["stderr"].as_str().unwrap(),
-        "large stderr payload"
-    );
+    // Legacy bare-array shape behind format=array.
+    let legacy = get_json(&app, &token, "/api/v1/runs?format=array").await;
+    let legacy = legacy.as_array().unwrap();
+    assert_eq!(legacy.len(), 2);
+    assert!(legacy[0].get("stdout").is_none());
 
     // Filter by task_id
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(http::Method::GET)
-                .uri(format!("/api/v1/runs?task_id={}", task_id))
-                .header(http::header::AUTHORIZATION, auth_header(&token))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let runs: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(runs.len(), 2);
+    let page = get_json(&app, &token, &format!("/api/v1/runs?task_id={}", task_id)).await;
+    assert_eq!(page["runs"].as_array().unwrap().len(), 2);
 
     // Filter by status
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(http::Method::GET)
-                .uri("/api/v1/runs?status=failed")
-                .header(http::header::AUTHORIZATION, auth_header(&token))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let runs: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    let page = get_json(&app, &token, "/api/v1/runs?status=failed").await;
+    let runs = page["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["status"].as_str().unwrap(), "failed");
 
     // List task-specific runs
+    let page = get_json(&app, &token, &format!("/api/v1/tasks/{}/runs", task_id)).await;
+    let runs = page["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs[0].get("stdout").is_none());
+
+    // Detail is metadata-only by default; include_output=true restores output.
+    let run_id = runs[0]["id"].as_str().unwrap();
+    let detail = get_json(&app, &token, &format!("/api/v1/runs/{run_id}")).await;
+    assert!(detail.get("stdout").is_none());
+    assert_eq!(detail["stdout_bytes"].as_i64(), Some(20));
+    let detail = get_json(
+        &app,
+        &token,
+        &format!("/api/v1/runs/{run_id}?include_output=true"),
+    )
+    .await;
+    assert_eq!(detail["stdout"].as_str(), Some("large stdout payload"));
+    assert_eq!(detail["stderr"].as_str(), Some("large stderr payload"));
+    assert_eq!(detail["output_capped"].as_bool(), Some(false));
+
+    // Bad filters are 400s, not silently ignored.
+    for uri in [
+        "/api/v1/runs?status=bogus",
+        "/api/v1/runs?since=yesterday-ish",
+        "/api/v1/runs?before=no-such-run",
+        "/api/v1/runs?limit=0",
+        "/api/v1/runs?format=xml",
+        "/api/v1/runs?offset=10",
+    ] {
+        let (status, _) = get_status(&app, &token, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+
+    cleanup_db(&path);
+}
+
+async fn get_status(
+    app: &axum::Router,
+    token: &str,
+    uri: &str,
+) -> (StatusCode, serde_json::Value) {
     let response = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(http::Method::GET)
-                .uri(format!("/api/v1/tasks/{}/runs", task_id))
+                .uri(uri)
+                .header(http::header::AUTHORIZATION, auth_header(token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn runs_keyset_pagination_walks_all_pages_without_overlap() {
+    let (app, path, _mock) = setup_app().await;
+    let token = login(&app).await;
+    let task_id = create_enabled_task(&app, &token, "page-task").await;
+    let database = db::Database::new(&path).await.unwrap();
+    let conn = database.connect().await.unwrap();
+
+    // 7 runs, two pairs sharing the same started_at (tie broken by id).
+    let base = chrono::Utc::now() - chrono::Duration::hours(1);
+    for i in 0..7i64 {
+        let ts = base + chrono::Duration::seconds(i / 2);
+        seed_run(&conn, &task_id, JobRunStatus::Success, ts).await;
+    }
+
+    let mut seen = Vec::new();
+    let mut uri = "/api/v1/runs?limit=3".to_string();
+    let mut pages = 0;
+    loop {
+        let page = get_json(&app, &token, &uri).await;
+        pages += 1;
+        let runs = page["runs"].as_array().unwrap();
+        assert!(runs.len() <= 3);
+        for r in runs {
+            seen.push((
+                r["started_at"].as_str().unwrap().to_string(),
+                r["id"].as_str().unwrap().to_string(),
+            ));
+        }
+        match page["next_cursor"].as_str() {
+            Some(c) => uri = format!("/api/v1/runs?limit=3&before={c}"),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen.len(), 7);
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.reverse();
+    assert_eq!(seen, sorted, "pages must be in (started_at, id) DESC order");
+    sorted.dedup();
+    assert_eq!(sorted.len(), 7, "no run may appear twice");
+
+    // A timestamp cursor returns runs strictly older than it.
+    let cutoff = (base + chrono::Duration::seconds(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let page = get_json(&app, &token, &format!("/api/v1/runs?before={cutoff}")).await;
+    assert_eq!(page["runs"].as_array().unwrap().len(), 2);
+
+    // Limits: max 500, default 50.
+    let page = get_json(&app, &token, "/api/v1/runs?limit=100000").await;
+    assert_eq!(page["runs"].as_array().unwrap().len(), 7);
+
+    // since filters by start time.
+    let page = get_json(&app, &token, "/api/v1/runs?since=1m").await;
+    assert_eq!(page["runs"].as_array().unwrap().len(), 0);
+
+    cleanup_db(&path);
+}
+
+#[tokio::test]
+async fn run_log_endpoint_supports_offset_tail_and_limits() {
+    let (app, path, _mock) = setup_app().await;
+    let token = login(&app).await;
+    let task_id = create_enabled_task(&app, &token, "log-task").await;
+    let database = db::Database::new(&path).await.unwrap();
+    let conn = database.connect().await.unwrap();
+
+    let run = db::runs::create_job_run(
+        &conn,
+        &JobRun {
+            id: String::new(),
+            task_id: task_id.clone(),
+            started_at: String::new(),
+            finished_at: None,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            status: JobRunStatus::Running,
+            attempt: 1,
+            duration_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mut writer = db::output::OutputWriter::new(&run.id, 64 << 20);
+    use db::output::OutputStream::{Stderr, Stdout};
+    writer
+        .append(&conn, &[(Stdout, b"0123456789".to_vec()), (Stderr, b"ERR1\n".to_vec())])
+        .await
+        .unwrap();
+    writer
+        .append(&conn, &[(Stdout, b"abcdef".to_vec())])
+        .await
+        .unwrap();
+
+    let base = format!("/api/v1/runs/{}/log", run.id);
+
+    // Combined (default) is in write order across streams.
+    let all = get_json(&app, &token, &base).await;
+    assert_eq!(all["data"], "0123456789ERR1\nabcdef");
+    assert_eq!(all["total_bytes"], 21);
+    assert_eq!(all["next_offset"], 21);
+    assert_eq!(all["complete"], false, "run still running");
+
+    // offset + limit pages through stdout.
+    let p1 = get_json(&app, &token, &format!("{base}?stream=stdout&offset=0&limit=4")).await;
+    assert_eq!(p1["data"], "0123");
+    assert_eq!(p1["offset"], 0);
+    assert_eq!(p1["next_offset"], 4);
+    let p2 = get_json(&app, &token, &format!("{base}?stream=stdout&offset=8&limit=4")).await;
+    assert_eq!(p2["data"], "89ab", "page spans two chunks");
+    assert_eq!(p2["next_offset"], 12);
+
+    // offset past the end is an empty page at the end.
+    let end = get_json(&app, &token, &format!("{base}?stream=stdout&offset=999")).await;
+    assert_eq!(end["data"], "");
+    assert_eq!(end["offset"], 16);
+
+    // tail returns the last N bytes.
+    let tail = get_json(&app, &token, &format!("{base}?stream=stdout&tail=3")).await;
+    assert_eq!(tail["data"], "def");
+    assert_eq!(tail["offset"], 13);
+    let stderr = get_json(&app, &token, &format!("{base}?stream=stderr")).await;
+    assert_eq!(stderr["data"], "ERR1\n");
+
+    // Invalid params.
+    for q in ["offset=-1", "limit=0", "tail=-5", "stream=both"] {
+        let (status, _) = get_status(&app, &token, &format!("{base}?{q}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{q}");
+    }
+    let (status, _) = get_status(&app, &token, "/api/v1/runs/nope/log").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // limit is capped at 1 MiB.
+    let big = vec![b'x'; 1_500_000];
+    writer.append(&conn, &[(Stdout, big)]).await.unwrap();
+    let capped = get_json(&app, &token, &format!("{base}?stream=stdout&limit=99999999")).await;
+    assert_eq!(capped["data"].as_str().unwrap().len(), 1_048_576);
+    assert_eq!(capped["next_offset"], 1_048_576);
+    let default = get_json(&app, &token, &format!("{base}?stream=stdout")).await;
+    assert_eq!(default["data"].as_str().unwrap().len(), 65_536);
+
+    // Finish the run: reading to the end is now `complete`.
+    let mut finished = db::runs::get_job_run_by_id(&conn, &run.id).await.unwrap();
+    finished.status = JobRunStatus::Success;
+    finished.finished_at = Some(chrono::Utc::now().to_rfc3339());
+    db::runs::update_job_run(&conn, &finished).await.unwrap();
+    let last = get_json(&app, &token, &format!("{base}?stream=stdout&tail=10")).await;
+    assert_eq!(last["complete"], true);
+
+    // Download streams the whole thing as text/plain.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("{base}/download?stream=stdout"))
                 .header(http::header::AUTHORIZATION, auth_header(&token))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-
     assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[http::header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let runs: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(runs.len(), 2);
-    assert!(runs[0].get("stdout").is_none());
-    assert!(runs[0].get("stderr").is_none());
+    assert_eq!(bytes.len(), 16 + 1_500_000);
+    assert!(bytes.starts_with(b"0123456789abcdef"));
 
+    cleanup_db(&path);
+}
+
+#[tokio::test]
+async fn run_log_reads_legacy_inline_output() {
+    let (app, path, _mock) = setup_app().await;
+    let token = login(&app).await;
+    let task_id = create_enabled_task(&app, &token, "legacy-task").await;
+    let database = db::Database::new(&path).await.unwrap();
+    let conn = database.connect().await.unwrap();
+    // Pre-0.2 rows kept output inline in job_runs.
+    let run = db::runs::create_job_run(
+        &conn,
+        &JobRun {
+            id: String::new(),
+            task_id,
+            started_at: String::new(),
+            finished_at: Some(chrono::Utc::now().to_rfc3339()),
+            exit_code: Some(0),
+            stdout: "héllo wörld".to_string(),
+            stderr: "warn\n".to_string(),
+            status: JobRunStatus::Success,
+            attempt: 1,
+            duration_ms: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    let base = format!("/api/v1/runs/{}/log", run.id);
+    let all = get_json(&app, &token, &base).await;
+    assert_eq!(all["data"], "héllo wörldwarn\n");
+    assert_eq!(all["complete"], true);
+    // A page boundary inside a multi-byte char never yields U+FFFD.
+    let p = get_json(&app, &token, &format!("{base}?stream=stdout&limit=2")).await;
+    assert_eq!(p["data"], "h");
+    assert_eq!(p["next_offset"], 1);
+    let p = get_json(&app, &token, &format!("{base}?stream=stdout&offset=1&limit=2")).await;
+    assert_eq!(p["data"], "é");
     cleanup_db(&path);
 }
 

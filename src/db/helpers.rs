@@ -16,13 +16,17 @@ pub enum DbError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
-    #[error("Connection error: {0}")]
-    #[allow(dead_code)]
-    ConnectionError(String),
+    #[error("Invalid request: {0}")]
+    InvalidInput(String),
 
     #[error("Query error: {0}")]
     QueryError(String),
 }
+
+/// Column list matching [`JobRunSummary`]'s `FromRow` impl. Deliberately
+/// excludes the legacy `stdout`/`stderr` columns so list queries never page in
+/// output blobs.
+pub const RUN_SUMMARY_COLUMNS: &str = "id, task_id, started_at, finished_at, exit_code, status, attempt, duration_ms, stdout_bytes, stderr_bytes, output_truncated";
 
 /// Helper trait for mapping database rows to domain models.
 pub trait FromRow: Sized {
@@ -120,6 +124,9 @@ impl FromRow for JobRunSummary {
             status,
             attempt: row.get::<i32>(6)?,
             duration_ms: row.get::<Option<i64>>(7)?,
+            stdout_bytes: row.get::<i64>(8)?,
+            stderr_bytes: row.get::<i64>(9)?,
+            output_truncated: row.get::<i64>(10)? != 0,
         })
     }
 }

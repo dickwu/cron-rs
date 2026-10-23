@@ -17,6 +17,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use tokio::sync::RwLock;
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::error;
@@ -70,6 +71,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs", get(runs::list_runs))
         .route("/api/v1/runs/{id}", get(runs::get_run))
         .route("/api/v1/runs/{id}/hooks", get(runs::list_hook_runs))
+        .route("/api/v1/runs/{id}/log", get(runs::get_run_log))
+        .route("/api/v1/runs/{id}/log/download", get(runs::download_run_log))
         .route("/api/v1/tasks/{id}/runs", get(runs::list_task_runs))
         // Dashboard
         .route("/api/v1/dashboard/summary", get(dashboard::summary))
@@ -94,6 +97,10 @@ pub fn router(state: AppState) -> Router {
         .merge(protected_routes)
         .fallback(static_files::static_handler)
         .layer(axum::Extension(JwtSecret(jwt_secret)))
+        // gzip/br for JSON and static assets. The default predicate skips
+        // tiny bodies, images and `text/event-stream`, so SSE keeps flushing
+        // event-by-event.
+        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
         .with_state(state)
