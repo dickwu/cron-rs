@@ -2531,3 +2531,13 @@ async fn renaming_disabled_task_removes_old_units() {
 
     cleanup_db(&path);
 }
+
+#[tokio::test]
+async fn status_reports_timezone() {
+    let (app, path, _mock) = setup_app().await;
+    let token = login(&app).await;
+    let body = get_json(&app, &token, "/api/v1/status").await;
+    assert!(body["timezone"].as_str().is_some_and(|tz| !tz.is_empty()));
+    assert!(body["task_count"].is_number());
+    cleanup_db(&path);
+}

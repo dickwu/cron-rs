@@ -871,3 +871,60 @@ async fn prune_runs_older_than_deletes_old() {
 
     cleanup_db(&path);
 }
+
+// Deleting a hook removes its hook_runs (foreign keys are enforced on every
+// connection, so the ON DELETE CASCADE fires).
+#[tokio::test]
+async fn hook_delete_cascades_hook_runs() {
+    let (database, path) = setup_db().await;
+    let conn = database.connect().await.unwrap();
+    let task = db::tasks::create(&conn, &make_test_task("hook-cascade", "true"))
+        .await
+        .unwrap();
+    let hook = db::hooks::create(
+        &conn,
+        &Hook {
+            id: String::new(),
+            task_id: Some(task.id.clone()),
+            hook_type: HookType::Success,
+            command: "true".into(),
+            timeout_secs: None,
+            run_order: 0,
+            created_at: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let run = db::runs::create_job_run(
+        &conn,
+        &JobRun {
+            id: String::new(),
+            task_id: task.id.clone(),
+            started_at: String::new(),
+            finished_at: None,
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            status: JobRunStatus::Success,
+            attempt: 1,
+            duration_ms: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "INSERT INTO hook_runs (id, job_run_id, hook_id, status) VALUES ('hr1', ?1, ?2, 'success')",
+        [run.id.as_str(), hook.id.as_str()],
+    )
+    .await
+    .unwrap();
+
+    db::hooks::delete(&conn, &hook.id).await.unwrap();
+    let mut rows = conn
+        .query("SELECT COUNT(*) FROM hook_runs", ())
+        .await
+        .unwrap();
+    let n: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+    assert_eq!(n, 0);
+    cleanup_db(&path);
+}

@@ -154,12 +154,13 @@ async fn sweep_spares_run_with_live_pid() {
     let database = setup_db(&path).await;
     let conn = database.connect().await.unwrap();
     let task = seed_task(&conn, "live-pid-task").await;
-    // This test process is definitely alive.
+    // This test process is definitely alive and started before the run row
+    // (as a real runner does), so grace 0 still spares it.
     let live_pid = std::process::id() as i64;
-    let run_id = seed_running_run(&conn, &task.id, 600, Some(live_pid)).await;
+    let run_id = seed_running_run(&conn, &task.id, 0, Some(live_pid)).await;
 
     let stub = StubSystemd::default();
-    let crashed = sweeper::sweep_once(&database, &stub, 120).await.unwrap();
+    let crashed = sweeper::sweep_once(&database, &stub, 0).await.unwrap();
 
     assert_eq!(crashed, 0);
     assert_eq!(run_status(&conn, &run_id).await, JobRunStatus::Running);
@@ -222,6 +223,50 @@ async fn sweep_marks_runs_of_deleted_tasks_as_crashed() {
         .unwrap();
 
     let stub = StubSystemd::default();
+    let crashed = sweeper::sweep_once(&database, &stub, 120).await.unwrap();
+
+    assert_eq!(crashed, 1);
+    assert_eq!(run_status(&conn, &run_id).await, JobRunStatus::Crashed);
+    cleanup_db(&path);
+}
+
+#[tokio::test]
+async fn sweep_detects_pid_reuse() {
+    let path = temp_db_path();
+    let database = setup_db(&path).await;
+    let conn = database.connect().await.unwrap();
+    let task = seed_task(&conn, "reused-pid-task").await;
+    // The run claims to have started 10 minutes ago, but the process now
+    // holding its PID started just now: it cannot be the runner.
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let run_id = seed_running_run(&conn, &task.id, 600, Some(child.id() as i64)).await;
+
+    let stub = StubSystemd::default();
+    let crashed = sweeper::sweep_once(&database, &stub, 120).await.unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert_eq!(crashed, 1);
+    assert_eq!(run_status(&conn, &run_id).await, JobRunStatus::Crashed);
+    cleanup_db(&path);
+}
+
+#[tokio::test]
+async fn sweep_crashes_runs_past_their_maximum_runtime_even_if_service_unknown() {
+    let path = temp_db_path();
+    let database = setup_db(&path).await;
+    let conn = database.connect().await.unwrap();
+    let mut task = seed_task(&conn, "bounded-task").await;
+    task.timeout_secs = Some(60);
+    let task = db::tasks::update(&conn, &task).await.unwrap();
+    // 60s timeout, no retries: anything older than ~1h10m is dead.
+    let run_id = seed_running_run(&conn, &task.id, 3 * 3600, None).await;
+
+    let stub = StubSystemd::default();
+    stub.set_service_active("bounded-task");
     let crashed = sweeper::sweep_once(&database, &stub, 120).await.unwrap();
 
     assert_eq!(crashed, 1);

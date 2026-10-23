@@ -636,29 +636,18 @@ fn classify_str(status: &str) -> Option<ActivityBucket> {
 }
 
 fn empty_buckets(range: DashboardRange) -> Vec<DashboardBucket> {
-    let mut cursor = if range.is_hourly() {
-        Utc.with_ymd_and_hms(
-            Utc::now().year(),
-            Utc::now().month(),
-            Utc::now().day(),
-            Utc::now().hour(),
-            0,
-            0,
-        )
+    empty_buckets_at(range, Utc::now())
+}
+
+/// Build the bucket grid ending at the bucket containing `now`. Reading the
+/// clock once avoids a torn timestamp when the hour/day rolls over between
+/// separate `Utc::now()` calls.
+fn empty_buckets_at(range: DashboardRange, now: chrono::DateTime<Utc>) -> Vec<DashboardBucket> {
+    let hour = if range.is_hourly() { now.hour() } else { 0 };
+    let mut cursor = Utc
+        .with_ymd_and_hms(now.year(), now.month(), now.day(), hour, 0, 0)
         .single()
-        .unwrap()
-    } else {
-        Utc.with_ymd_and_hms(
-            Utc::now().year(),
-            Utc::now().month(),
-            Utc::now().day(),
-            0,
-            0,
-            0,
-        )
-        .single()
-        .unwrap()
-    };
+        .expect("UTC has no gaps");
 
     let step = if range.is_hourly() {
         chrono::Duration::hours(1)
@@ -698,5 +687,29 @@ fn bucket_label(ts: chrono::DateTime<Utc>, range: DashboardRange) -> String {
         format!("{:02}:00", ts.hour())
     } else {
         format!("{}/{}", ts.month(), ts.day())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buckets_at_hour_boundary_end_at_current_hour() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap();
+        let buckets = empty_buckets_at(DashboardRange::H24, now);
+        assert_eq!(buckets.len() as i64, DashboardRange::H24.slots());
+        let last = Utc.with_ymd_and_hms(2026, 12, 31, 23, 0, 0).unwrap();
+        assert_eq!(
+            buckets.last().unwrap().bucket_start,
+            bucket_key(last, DashboardRange::H24)
+        );
+
+        let buckets = empty_buckets_at(DashboardRange::D7, now);
+        let today = Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap();
+        assert_eq!(
+            buckets.last().unwrap().bucket_start,
+            bucket_key(today, DashboardRange::D7)
+        );
     }
 }

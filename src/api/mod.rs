@@ -119,7 +119,14 @@ async fn health() -> impl IntoResponse {
 /// GET /api/v1/status — authenticated status overview
 async fn status(State(state): State<AppState>) -> impl IntoResponse {
     match dashboard::summary_data(&state).await {
-        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Ok(summary) => {
+            let mut body = serde_json::to_value(summary).unwrap_or_else(|_| json!({}));
+            let (timezone, source) = effective_timezone(&state.config.timezone);
+            body["timezone"] = json!(timezone);
+            body["timezone_source"] = json!(source);
+            body["version"] = json!(env!("CARGO_PKG_VERSION"));
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Err(e) => {
             error!("Failed to load status: {}", e);
             (
@@ -129,4 +136,31 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
                 .into_response()
         }
     }
+}
+
+/// The zone schedules are evaluated in: `CRON_RS_TIMEZONE` when set (it is
+/// appended to every OnCalendar expression), otherwise the host's zone.
+fn effective_timezone(configured: &str) -> (String, &'static str) {
+    if !configured.trim().is_empty() {
+        return (configured.trim().to_string(), "CRON_RS_TIMEZONE");
+    }
+    if let Ok(tz) = std::env::var("TZ") {
+        let tz = tz.trim_start_matches(':').trim();
+        if !tz.is_empty() {
+            return (tz.to_string(), "host");
+        }
+    }
+    if let Ok(target) = std::fs::read_link("/etc/localtime") {
+        let target = target.to_string_lossy();
+        if let Some((_, zone)) = target.split_once("zoneinfo/") {
+            return (zone.to_string(), "host");
+        }
+    }
+    if let Ok(zone) = std::fs::read_to_string("/etc/timezone") {
+        let zone = zone.trim();
+        if !zone.is_empty() {
+            return (zone.to_string(), "host");
+        }
+    }
+    ("UTC".to_string(), "host")
 }
