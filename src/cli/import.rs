@@ -72,13 +72,28 @@ pub async fn run_import(options: ImportOptions) -> anyhow::Result<()> {
     let database = db::Database::new(&config.db_path).await?;
     database.run_migrations().await?;
     let conn = database.connect().await?;
+    let systemctl = Systemctl::new(&config)?;
     let systemd = if options.enable {
-        Some(Systemctl::new(&config)?)
+        Some(&systemctl)
     } else {
         None
     };
 
     for candidate in candidates {
+        if let Err(reason) = crate::systemd::unit_gen::validate_task_name(&candidate.name) {
+            summary.failed += 1;
+            eprintln!("Skipped '{}': {}", candidate.name, reason);
+            continue;
+        }
+        // Same check as the API: never persist a schedule systemd rejects.
+        if let Err(err) = systemctl.validate_calendar(&candidate.schedule).await {
+            summary.failed += 1;
+            eprintln!(
+                "Skipped '{}': invalid schedule '{}': {:#}",
+                candidate.name, candidate.schedule, err
+            );
+            continue;
+        }
         let task = Task {
             id: String::new(),
             name: candidate.name.clone(),
@@ -284,10 +299,10 @@ pub fn cron_fields_to_on_calendar(fields: &[&str]) -> Result<String, String> {
         return Err("expected exactly 5 cron fields".to_string());
     }
 
-    let minute = normalize_step_origin(fields[0], "0");
-    let hour = normalize_step_origin(fields[1], "0");
-    let day_of_month = normalize_step_origin(fields[2], "1");
-    let month = normalize_named_field(fields[3], &MONTH_NAMES);
+    let minute = convert_cron_field(fields[0], "minute", 0, 59, &[])?;
+    let hour = convert_cron_field(fields[1], "hour", 0, 23, &[])?;
+    let day_of_month = convert_cron_field(fields[2], "day-of-month", 1, 31, &[])?;
+    let month = convert_cron_field(fields[3], "month", 1, 12, &MONTH_NAMES)?;
     let day_of_week = normalize_day_of_week(fields[4])?;
 
     if day_of_week.is_some() && day_of_month != "*" {
@@ -304,9 +319,64 @@ pub fn cron_fields_to_on_calendar(fields: &[&str]) -> Result<String, String> {
     }
 }
 
-fn normalize_step_origin(field: &str, origin: &str) -> String {
-    let normalized = normalize_named_field(field, &[]);
-    normalized.replace("*/", &format!("{origin}/"))
+/// Convert one numeric cron field to OnCalendar syntax: `*/n` → `min/n`,
+/// `a-b` → `a..b`, `a-b/n` → `a..b/n`, lists kept. Values are range-checked
+/// so a typo fails the import instead of producing a never-firing timer.
+fn convert_cron_field(
+    field: &str,
+    label: &str,
+    min: u32,
+    max: u32,
+    names: &[(&str, &str)],
+) -> Result<String, String> {
+    let field = normalize_named_field(field, names);
+    if field == "*" {
+        return Ok(field);
+    }
+    let check = |v: &str| -> Result<u32, String> {
+        let n: u32 = v
+            .parse()
+            .map_err(|_| format!("invalid {label} value '{v}'"))?;
+        if n < min || n > max {
+            return Err(format!("{label} value {n} is outside {min}-{max}"));
+        }
+        Ok(n)
+    };
+    let mut parts = Vec::new();
+    for token in field.split(',') {
+        let (range, step) = match token.split_once('/') {
+            Some((range, step)) => {
+                let n: u32 = step
+                    .parse()
+                    .map_err(|_| format!("invalid {label} step '{step}'"))?;
+                if n == 0 {
+                    return Err(format!("{label} step must be > 0"));
+                }
+                (range, Some(n))
+            }
+            None => (token, None),
+        };
+        let range = if range == "*" {
+            if step.is_some() {
+                min.to_string()
+            } else {
+                "*".to_string()
+            }
+        } else if let Some((a, b)) = range.split_once('-') {
+            let (a, b) = (check(a)?, check(b)?);
+            if a > b {
+                return Err(format!("{label} range {a}-{b} is reversed"));
+            }
+            format!("{a}..{b}")
+        } else {
+            check(range)?.to_string()
+        };
+        parts.push(match step {
+            Some(n) => format!("{range}/{n}"),
+            None => range,
+        });
+    }
+    Ok(parts.join(","))
 }
 
 fn normalize_named_field(field: &str, names: &[(&str, &str)]) -> String {
@@ -583,6 +653,27 @@ mod tests {
 
         assert_eq!(candidate.schedule, "*-*-* 00:00:00");
         assert_eq!(candidate.command, "/usr/local/bin/backup");
+    }
+
+    #[test]
+    fn converts_ranges_steps_and_lists() {
+        assert_eq!(
+            cron_fields_to_on_calendar(&["*/15", "9-17", "1-15/2", "1,6-8", "*"]).unwrap(),
+            "*-1,6..8-1..15/2 9..17:0/15:00"
+        );
+        assert_eq!(
+            cron_fields_to_on_calendar(&["5/10", "*/2", "*", "jan-mar", "*"]).unwrap(),
+            "*-1..3-* 0/2:5/10:00"
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_range_cron_values() {
+        assert!(cron_fields_to_on_calendar(&["60", "*", "*", "*", "*"]).is_err());
+        assert!(cron_fields_to_on_calendar(&["0", "24", "*", "*", "*"]).is_err());
+        assert!(cron_fields_to_on_calendar(&["0", "0", "0", "*", "*"]).is_err());
+        assert!(cron_fields_to_on_calendar(&["0", "17-9", "*", "*", "*"]).is_err());
+        assert!(cron_fields_to_on_calendar(&["*/0", "*", "*", "*", "*"]).is_err());
     }
 
     #[test]
