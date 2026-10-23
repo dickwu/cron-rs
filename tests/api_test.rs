@@ -1418,7 +1418,7 @@ async fn run_log_reads_legacy_inline_output() {
     let task_id = create_enabled_task(&app, &token, "legacy-task").await;
     let database = db::Database::new(&path).await.unwrap();
     let conn = database.connect().await.unwrap();
-    // Pre-0.2 rows kept output inline in job_runs.
+    // Pre-0.1.6 rows kept output inline in job_runs.
     let run = db::runs::create_job_run(
         &conn,
         &JobRun {

@@ -23,7 +23,7 @@ CREATE INDEX IF NOT EXISTS idx_run_output_stream ON run_output(run_id, stream, e
 CREATE INDEX IF NOT EXISTS idx_run_output_combined ON run_output(run_id, cend);
 
 -- Byte counts are stored so list endpoints can report sizes without touching
--- any output. `output_chunked` = 1 for runs written by >= 0.2.0; older runs
+-- any output. `output_chunked` = 1 for runs written by >= 0.1.6; older runs
 -- keep their output in the legacy stdout/stderr columns, read lazily.
 ALTER TABLE job_runs ADD COLUMN stdout_bytes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE job_runs ADD COLUMN stderr_bytes INTEGER NOT NULL DEFAULT 0;

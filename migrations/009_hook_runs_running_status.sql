@@ -1,7 +1,7 @@
 -- hook_runs.status declared DEFAULT 'running' but its CHECK did not allow
 -- 'running', so the runner inserted a fake 'success' while a hook was still
 -- executing. Rebuild the table with 'running' allowed. Rows whose job run or
--- hook no longer exists (foreign keys were not enforced before 0.2.0) are
+-- hook no longer exists (foreign keys were not enforced before 0.1.6) are
 -- dropped instead of copied, since they would violate the constraints now
 -- that connections enable foreign_keys.
 -- Runs of tasks that were deleted while foreign keys were off.

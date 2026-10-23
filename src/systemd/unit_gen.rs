@@ -31,7 +31,7 @@ fn short_hash(input: &str) -> String {
     format!("{hash:08x}")
 }
 
-/// Pre-0.2 unit naming: every unsafe char became `-` and dashes were
+/// Pre-0.1.6 unit naming: every unsafe char became `-` and dashes were
 /// trimmed. Distinct task names could collide ("a b", "a.b", "a-b"), and an
 /// all-symbol name produced the bare `cron-rs-` prefix.
 pub fn legacy_unit_name(task_name: &str) -> String {

@@ -2,7 +2,7 @@
 //!
 //! The runner appends only new bytes as `(seq, stream, offsets, data)` rows;
 //! readers fetch byte ranges with `substr()` so neither side ever loads or
-//! rewrites a whole log. Runs created before 0.2.0 still hold their output in
+//! rewrites a whole log. Runs created before 0.1.6 still hold their output in
 //! the legacy `job_runs.stdout/stderr` columns and are read from there lazily
 //! until the daemon's background [`convert_legacy_batch`] pass chunks them.
 
@@ -392,7 +392,7 @@ async fn read_chunks(
     Ok((begin, out))
 }
 
-/// Convert up to `batch` finished pre-0.2.0 runs from the legacy inline
+/// Convert up to `batch` finished pre-0.1.6 runs from the legacy inline
 /// `job_runs.stdout/stderr` columns into `run_output` chunks, one transaction
 /// per run. Returns how many runs were converted (0 = nothing left).
 ///
@@ -476,7 +476,7 @@ pub async fn convert_legacy_batch(conn: &Connection, batch: i64) -> Result<usize
     Ok(ids.len())
 }
 
-/// Pre-0.2.0 runs: output lives in job_runs.stdout/stderr (each already capped
+/// Pre-0.1.6 runs: output lives in job_runs.stdout/stderr (each already capped
 /// at 1 MiB by the old runner). "combined" is stdout followed by stderr since
 /// the interleaving was never recorded.
 async fn read_legacy(

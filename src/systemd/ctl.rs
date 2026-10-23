@@ -209,7 +209,7 @@ fn service_belongs_to(content: &str, task_id: &str) -> bool {
 
 /// List cron-rs generated unit files in `unit_dir` that do not belong to any
 /// of `tasks` (e.g. left behind by renames, deletes while systemd was
-/// unavailable, or the pre-0.2 naming scheme). Only files carrying the
+/// unavailable, or the pre-0.1.6 naming scheme). Only files carrying the
 /// generated `Description=cron-rs task:` / `cron-rs timer:` header are
 /// considered, and the daemon unit is never returned.
 pub fn find_orphaned_units(unit_dir: &Path, tasks: &[Task]) -> Vec<String> {
@@ -328,7 +328,7 @@ impl SystemdManager for Systemctl {
             })?;
         info!("wrote service unit: {}", service_path.display());
 
-        // Units written under the pre-0.2 naming scheme for this very task
+        // Units written under the pre-0.1.6 naming scheme for this very task
         // (identified by its id) would otherwise keep firing alongside the
         // new ones.
         self.remove_legacy_units(task).await;

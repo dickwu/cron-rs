@@ -2,18 +2,18 @@
 
 ## Done
 
-### DB Retention Policy (0.2.0)
+### DB Retention Policy (0.1.6)
 Runs, their chunked output and hook runs older than `retention_days` are pruned
 by the daemon at startup and then daily. Retention is **not** an env var: it is
 stored in the `settings` table (`retention_days`, default 30, `0` = keep
 forever) and edited from the dashboard Settings page or `PUT /api/v1/settings`.
 
-### OnCalendar Validation (0.2.0)
+### OnCalendar Validation (0.1.6)
 Task create/update validates schedules with `systemd-analyze calendar` and
 returns 400 on invalid expressions. `GET /api/v1/schedule/preview?expr=...&count=N`
 returns the next trigger times computed by systemd.
 
-### Password Change Command (0.2.0)
+### Password Change Command (0.1.6)
 `cron-rs passwd` (interactive, or `--password-stdin`) rewrites the Argon2 hash
 in `<config-dir>/.env` (mode 0600); `--rotate-secret` also generates a new JWT
 secret, invalidating all issued tokens. Restart the daemon to apply

@@ -38,7 +38,7 @@ pub struct ListRunsQuery {
     pub before: Option<String>,
     /// Time-window filter: relative (`24h`, `7d`) or RFC 3339.
     pub since: Option<String>,
-    /// `format=array` returns the pre-0.2 bare JSON array and honours
+    /// `format=array` returns the pre-0.1.6 bare JSON array and honours
     /// `offset`. Deprecated; the default is `{runs, next_cursor}`.
     pub format: Option<String>,
     /// Only with `format=array`.

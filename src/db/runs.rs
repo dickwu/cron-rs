@@ -69,7 +69,7 @@ pub async fn create_job_run(conn: &Connection, run: &JobRun) -> Result<JobRun, D
 }
 
 /// Get a job run by its id, including the legacy inline output columns.
-/// For runs created by >= 0.2.0 those columns are empty; use
+/// For runs created by >= 0.1.6 those columns are empty; use
 /// [`crate::db::output::read_log`] to read output.
 pub async fn get_job_run_by_id(conn: &Connection, id: &str) -> Result<JobRun, DbError> {
     let mut rows = conn
@@ -326,7 +326,7 @@ pub async fn prune_runs_older_than(conn: &Connection, days: u32) -> Result<u64, 
 
     if deleted > 0 {
         // Return freed pages to the OS when the database was created with
-        // auto_vacuum=INCREMENTAL (all databases created by >= 0.2.0); a
+        // auto_vacuum=INCREMENTAL (all databases created by >= 0.1.6); a
         // no-op otherwise, where SQLite reuses the free pages instead.
         if let Ok(mut rows) = conn.query("PRAGMA incremental_vacuum", ()).await {
             while let Ok(Some(_)) = rows.next().await {}

@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "cron-rs"
-version = "0.2.0"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "argon2",
