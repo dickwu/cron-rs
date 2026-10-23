@@ -109,8 +109,11 @@ impl Database {
         let conn = self.inner.db.connect()?;
         // Use query for PRAGMAs that return rows (libsql execute() errors on statements
         // that return rows). Consume result rows to complete each statement.
-        pragma(&conn, "PRAGMA journal_mode=WAL").await?;
+        // busy_timeout first: `journal_mode=WAL` needs a lock, and without a
+        // timeout it fails immediately with "database is locked" when another
+        // connection (e.g. a sibling background task at startup) is writing.
         pragma(&conn, "PRAGMA busy_timeout=5000").await?;
+        pragma(&conn, "PRAGMA journal_mode=WAL").await?;
         pragma(&conn, "PRAGMA foreign_keys=ON").await?;
         Ok(conn)
     }

@@ -24,20 +24,32 @@ const LEGACY_BATCH: i64 = 50;
 /// time because unconverted runs are served from the legacy columns.
 pub fn spawn_legacy_output_conversion(db: Arc<Database>) {
     tokio::spawn(async move {
-        let conn = match db.connect().await {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("legacy output conversion: cannot connect: {:#}", e);
-                return;
-            }
-        };
         let mut total = 0usize;
+        let mut failures = 0u32;
         loop {
-            match db::output::convert_legacy_batch(&conn, LEGACY_BATCH).await {
+            let step = match db.connect().await {
+                Ok(conn) => db::output::convert_legacy_batch(&conn, LEGACY_BATCH)
+                    .await
+                    .map_err(anyhow::Error::from),
+                Err(e) => Err(e),
+            };
+            match step {
                 Ok(0) => break,
-                Ok(n) => total += n,
+                Ok(n) => {
+                    total += n;
+                    failures = 0;
+                }
+                // Transient (e.g. "database is locked" under heavy writes):
+                // back off and retry a few times before giving up until the
+                // next daemon start.
+                Err(e) if failures < 5 => {
+                    failures += 1;
+                    warn!("legacy output conversion: {:#}; retrying", e);
+                    tokio::time::sleep(Duration::from_secs(5 * failures as u64)).await;
+                    continue;
+                }
                 Err(e) => {
-                    warn!("legacy output conversion stopped: {}", e);
+                    warn!("legacy output conversion stopped: {:#}", e);
                     break;
                 }
             }

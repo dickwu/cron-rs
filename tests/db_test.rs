@@ -980,3 +980,19 @@ async fn run_page_queries_use_indexes() {
 
     cleanup_db(&path);
 }
+
+#[tokio::test]
+async fn connect_waits_for_lock_instead_of_failing() {
+    let (database, path) = setup_db().await;
+    let holder = database.connect().await.unwrap();
+    // Hold an exclusive lock briefly, as a sibling startup task might.
+    holder.execute("BEGIN EXCLUSIVE", ()).await.unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        holder.execute("COMMIT", ()).await.unwrap();
+    });
+    let conn = database.connect().await;
+    assert!(conn.is_ok(), "connect failed under lock: {:?}", conn.err());
+    release.await.unwrap();
+    let _ = std::fs::remove_file(&path);
+}
