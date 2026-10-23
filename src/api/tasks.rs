@@ -4,10 +4,11 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{error, info};
 
+use super::patch::Patch;
 use super::{hooks::HookResponse, AppState};
 use crate::db;
 use crate::db::helpers::DbError;
@@ -32,43 +33,26 @@ pub struct CreateTaskRequest {
     pub sandbox_profile: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
-enum OptionalStringUpdate {
-    #[default]
-    Missing,
-    Clear,
-    Set(String),
-}
-
-impl<'de> Deserialize<'de> for OptionalStringUpdate {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = Option::<String>::deserialize(deserializer)?;
-        Ok(match value {
-            Some(value) => Self::Set(value),
-            None => Self::Clear,
-        })
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub struct UpdateTaskRequest {
     pub name: Option<String>,
     pub command: Option<String>,
     pub schedule: Option<String>,
     pub tags: Option<Vec<String>>,
-    pub description: Option<String>,
+    /// Absent keeps the description; `null` clears it to "".
+    #[serde(default)]
+    pub description: Patch<String>,
     pub max_retries: Option<i32>,
     pub retry_delay_secs: Option<i32>,
-    pub timeout_secs: Option<i32>,
+    /// Absent keeps the timeout; `null` removes it.
+    #[serde(default)]
+    pub timeout_secs: Patch<i32>,
     pub concurrency_policy: Option<String>,
     pub enabled: Option<bool>,
     #[serde(default)]
-    lock_key: OptionalStringUpdate,
+    pub lock_key: Patch<String>,
     #[serde(default)]
-    sandbox_profile: OptionalStringUpdate,
+    pub sandbox_profile: Patch<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -116,6 +100,7 @@ impl From<Task> for TaskResponse {
 pub struct TaskSummaryResponse {
     pub id: String,
     pub name: String,
+    pub command: String,
     pub schedule: String,
     pub tags: Vec<String>,
     pub enabled: bool,
@@ -127,6 +112,7 @@ impl From<Task> for TaskSummaryResponse {
         TaskSummaryResponse {
             id: t.id,
             name: t.name,
+            command: t.command,
             schedule: t.schedule,
             tags: t.tags,
             enabled: t.enabled,
@@ -143,6 +129,27 @@ pub struct TaskDetailResponse {
 }
 
 const TASK_DETAIL_RUN_LIMIT: i64 = 50;
+
+/// Default delay between retries, shared by the API, CLI, import and the
+/// DB column default (migration 001) so every entry point agrees.
+pub const DEFAULT_RETRY_DELAY_SECS: i32 = crate::models::task::DEFAULT_RETRY_DELAY_SECS;
+
+fn validate_numbers(
+    max_retries: Option<i32>,
+    retry_delay_secs: Option<i32>,
+    timeout_secs: Option<i32>,
+) -> Result<(), String> {
+    if max_retries.is_some_and(|v| v < 0) {
+        return Err("max_retries must be >= 0".into());
+    }
+    if retry_delay_secs.is_some_and(|v| v < 0) {
+        return Err("retry_delay_secs must be >= 0".into());
+    }
+    if timeout_secs.is_some_and(|v| v <= 0) {
+        return Err("timeout_secs must be > 0 (use null for no timeout)".into());
+    }
+    Ok(())
+}
 
 // --- Helpers ---
 
@@ -199,13 +206,13 @@ fn normalize_sandbox_profile(profile: Option<String>) -> Result<Option<String>, 
 }
 
 fn parse_optional_string_update(
-    value: OptionalStringUpdate,
+    value: Patch<String>,
     field: &str,
 ) -> Result<Option<Option<String>>, String> {
     match value {
-        OptionalStringUpdate::Missing => Ok(None),
-        OptionalStringUpdate::Clear => Ok(Some(None)),
-        OptionalStringUpdate::Set(value) => {
+        Patch::Missing => Ok(None),
+        Patch::Null => Ok(Some(None)),
+        Patch::Value(value) => {
             let normalized = normalize_lock_key(Some(value))
                 .ok_or_else(|| format!("{field} cannot be empty"))?;
             Ok(Some(Some(normalized)))
@@ -308,6 +315,12 @@ pub async fn create_task(
     State(state): State<AppState>,
     Json(body): Json<CreateTaskRequest>,
 ) -> impl IntoResponse {
+    if let Err(e) = unit_gen::validate_task_name(&body.name) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
+    if let Err(e) = validate_numbers(body.max_retries, body.retry_delay_secs, body.timeout_secs) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
     // Reject schedules systemd cannot parse before anything is persisted;
     // otherwise the task would be saved with a timer that can never fire.
     if let Err(e) = state.systemd.validate_calendar(&body.schedule).await {
@@ -337,7 +350,7 @@ pub async fn create_task(
         description: body.description.unwrap_or_default(),
         enabled: true,
         max_retries: body.max_retries.unwrap_or(0),
-        retry_delay_secs: body.retry_delay_secs.unwrap_or(5),
+        retry_delay_secs: body.retry_delay_secs.unwrap_or(DEFAULT_RETRY_DELAY_SECS),
         timeout_secs: body.timeout_secs,
         concurrency_policy,
         lock_key: normalize_lock_key(body.lock_key),
@@ -501,6 +514,18 @@ pub async fn update_task(
     Path(id): Path<String>,
     Json(body): Json<UpdateTaskRequest>,
 ) -> impl IntoResponse {
+    if let Some(name) = &body.name {
+        if let Err(e) = unit_gen::validate_task_name(name) {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+        }
+    }
+    let new_timeout = match &body.timeout_secs {
+        Patch::Value(t) => Some(*t),
+        _ => None,
+    };
+    if let Err(e) = validate_numbers(body.max_retries, body.retry_delay_secs, new_timeout) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
     // Reject schedules systemd cannot parse before touching the DB.
     if let Some(schedule) = &body.schedule {
         if let Err(e) = state.systemd.validate_calendar(schedule).await {
@@ -552,11 +577,15 @@ pub async fn update_task(
         command: body.command.unwrap_or(existing.command),
         schedule: body.schedule.unwrap_or(existing.schedule),
         tags: body.tags.map(normalize_tags).unwrap_or(existing.tags),
-        description: body.description.unwrap_or(existing.description),
+        description: match body.description {
+            Patch::Missing => existing.description,
+            Patch::Null => String::new(),
+            Patch::Value(d) => d,
+        },
         enabled: body.enabled.unwrap_or(existing.enabled),
         max_retries: body.max_retries.unwrap_or(existing.max_retries),
         retry_delay_secs: body.retry_delay_secs.unwrap_or(existing.retry_delay_secs),
-        timeout_secs: body.timeout_secs.or(existing.timeout_secs),
+        timeout_secs: body.timeout_secs.apply(existing.timeout_secs),
         concurrency_policy,
         lock_key: match parse_optional_string_update(body.lock_key, "lock_key") {
             Ok(Some(lock_key)) => lock_key,
@@ -613,6 +642,15 @@ pub async fn update_task(
                 )})),
             )
                 .into_response();
+        }
+    } else if existing.name != saved.name {
+        // Renamed while (or into) disabled: the old units would be orphaned
+        // under the old name. Drop them; enable/trigger reinstall fresh ones.
+        if let Err(e) = state.systemd.remove_task(&existing.name).await {
+            error!(
+                "Failed to remove old systemd units for renamed task '{}': {}",
+                existing.name, e
+            );
         }
     } else if existing.enabled {
         // Transitioning enabled -> disabled: stop and disable the timer so it
@@ -826,48 +864,34 @@ pub async fn trigger_task(
         }
     };
 
-    // Spawn `cron-rs run --task-id ... --task-name ... --db-path ...` as a detached background process
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            error!("Failed to resolve current executable: {}", e);
+    // Start the task's systemd oneshot service rather than spawning the
+    // runner from the daemon: scheduled and manual runs then share the same
+    // lock_key flock, sandbox profile and cgroup.
+    match state.systemd.is_service_active(&task.name).await {
+        Ok(true) => {
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Internal server error"})),
+                StatusCode::CONFLICT,
+                Json(json!({"error": format!("Task '{}' is already running", task.name)})),
             )
                 .into_response();
         }
-    };
+        Ok(false) => {}
+        Err(e) => {
+            // Not fatal: the runner's own concurrency policy still applies.
+            error!("Failed to query service state for '{}': {:#}", task.name, e);
+        }
+    }
 
-    let db_path = state.config.db_path.to_string_lossy().to_string();
-
-    // Clone values needed after the spawn
+    if let Err(e) = state.systemd.start_service(&task).await {
+        error!("Failed to start service for task '{}': {:#}", task.name, e);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("Failed to start task '{}': {:#}", task.name, e)})),
+        )
+            .into_response();
+    }
     let task_name = task.name.clone();
     let task_id = task.id.clone();
-    let spawn_id = id.clone();
-
-    tokio::spawn(async move {
-        let result = tokio::process::Command::new(&exe)
-            .arg("run")
-            .arg("--task-id")
-            .arg(&spawn_id)
-            .arg("--task-name")
-            .arg(&task.name)
-            .arg("--db-path")
-            .arg(&db_path)
-            .spawn();
-
-        match result {
-            Ok(mut child) => {
-                if let Err(e) = child.wait().await {
-                    error!("Triggered task run process failed: {}", e);
-                }
-            }
-            Err(e) => {
-                error!("Failed to spawn triggered task run: {}", e);
-            }
-        }
-    });
 
     info!("Triggered task '{}' (id: {})", task_name, task_id);
     (
@@ -875,4 +899,60 @@ pub async fn trigger_task(
         Json(json!({"message": "Task triggered", "task_id": task_id})),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PreviewQuery {
+    pub schedule: Option<String>,
+    pub count: Option<u32>,
+}
+
+const DEFAULT_PREVIEW_COUNT: u32 = 5;
+const MAX_PREVIEW_COUNT: u32 = 50;
+
+/// GET /api/v1/schedule/preview?schedule=<OnCalendar>&count=N
+///
+/// `{ "next_runs": [RFC3339 UTC, ...] }` computed by `systemd-analyze
+/// calendar` with CRON_RS_TIMEZONE applied, exactly as the timer will see it.
+/// 400 for an invalid schedule or count, 503 when systemd-analyze is missing.
+pub async fn preview_schedule(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<PreviewQuery>,
+) -> impl IntoResponse {
+    let schedule = match q.schedule.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "schedule is required"})),
+            )
+                .into_response();
+        }
+    };
+    let count = q.count.unwrap_or(DEFAULT_PREVIEW_COUNT);
+    if count == 0 || count > MAX_PREVIEW_COUNT {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("count must be between 1 and {MAX_PREVIEW_COUNT}")})),
+        )
+            .into_response();
+    }
+    match state.systemd.preview_calendar(&schedule, count).await {
+        Ok(next_runs) => (StatusCode::OK, Json(json!({ "next_runs": next_runs }))).into_response(),
+        Err(e)
+            if e.downcast_ref::<crate::systemd::CalendarPreviewUnavailable>()
+                .is_some() =>
+        {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": format!("{:#}", e)})),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("invalid schedule: {:#}", e)})),
+        )
+            .into_response(),
+    }
 }

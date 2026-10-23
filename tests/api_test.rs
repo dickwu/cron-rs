@@ -494,7 +494,8 @@ async fn t23_crud_tasks() {
     let tasks: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0]["name"].as_str().unwrap(), "test-task");
-    assert!(tasks[0].get("command").is_none());
+    // The web task list shows the command, so summaries carry it.
+    assert!(tasks[0].get("command").is_some());
     assert!(tasks[0].get("description").is_none());
 
     // --- GET ---
@@ -1084,8 +1085,14 @@ async fn t29_runs_list_with_filters() {
     for r in runs {
         assert!(r.get("stdout").is_none());
         assert!(r.get("stderr").is_none());
-        assert_eq!(r["stdout_bytes"].as_i64(), Some("large stdout payload".len() as i64));
-        assert_eq!(r["stderr_bytes"].as_i64(), Some("large stderr payload".len() as i64));
+        assert_eq!(
+            r["stdout_bytes"].as_i64(),
+            Some("large stdout payload".len() as i64)
+        );
+        assert_eq!(
+            r["stderr_bytes"].as_i64(),
+            Some("large stderr payload".len() as i64)
+        );
     }
 
     // include_output no longer inflates list responses.
@@ -1145,11 +1152,7 @@ async fn t29_runs_list_with_filters() {
     cleanup_db(&path);
 }
 
-async fn get_status(
-    app: &axum::Router,
-    token: &str,
-    uri: &str,
-) -> (StatusCode, serde_json::Value) {
+async fn get_status(app: &axum::Router, token: &str, uri: &str) -> (StatusCode, serde_json::Value) {
     let response = app
         .clone()
         .oneshot(
@@ -1214,8 +1217,8 @@ async fn runs_keyset_pagination_walks_all_pages_without_overlap() {
     assert_eq!(sorted.len(), 7, "no run may appear twice");
 
     // A timestamp cursor returns runs strictly older than it.
-    let cutoff = (base + chrono::Duration::seconds(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let cutoff =
+        (base + chrono::Duration::seconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let page = get_json(&app, &token, &format!("/api/v1/runs?before={cutoff}")).await;
     assert_eq!(page["runs"].as_array().unwrap().len(), 2);
 
@@ -1258,7 +1261,13 @@ async fn run_log_endpoint_supports_offset_tail_and_limits() {
     let mut writer = db::output::OutputWriter::new(&run.id, 64 << 20);
     use db::output::OutputStream::{Stderr, Stdout};
     writer
-        .append(&conn, &[(Stdout, b"0123456789".to_vec()), (Stderr, b"ERR1\n".to_vec())])
+        .append(
+            &conn,
+            &[
+                (Stdout, b"0123456789".to_vec()),
+                (Stderr, b"ERR1\n".to_vec()),
+            ],
+        )
         .await
         .unwrap();
     writer
@@ -1276,11 +1285,21 @@ async fn run_log_endpoint_supports_offset_tail_and_limits() {
     assert_eq!(all["complete"], false, "run still running");
 
     // offset + limit pages through stdout.
-    let p1 = get_json(&app, &token, &format!("{base}?stream=stdout&offset=0&limit=4")).await;
+    let p1 = get_json(
+        &app,
+        &token,
+        &format!("{base}?stream=stdout&offset=0&limit=4"),
+    )
+    .await;
     assert_eq!(p1["data"], "0123");
     assert_eq!(p1["offset"], 0);
     assert_eq!(p1["next_offset"], 4);
-    let p2 = get_json(&app, &token, &format!("{base}?stream=stdout&offset=8&limit=4")).await;
+    let p2 = get_json(
+        &app,
+        &token,
+        &format!("{base}?stream=stdout&offset=8&limit=4"),
+    )
+    .await;
     assert_eq!(p2["data"], "89ab", "page spans two chunks");
     assert_eq!(p2["next_offset"], 12);
 
@@ -1307,7 +1326,12 @@ async fn run_log_endpoint_supports_offset_tail_and_limits() {
     // limit is capped at 1 MiB.
     let big = vec![b'x'; 1_500_000];
     writer.append(&conn, &[(Stdout, big)]).await.unwrap();
-    let capped = get_json(&app, &token, &format!("{base}?stream=stdout&limit=99999999")).await;
+    let capped = get_json(
+        &app,
+        &token,
+        &format!("{base}?stream=stdout&limit=99999999"),
+    )
+    .await;
     assert_eq!(capped["data"].as_str().unwrap().len(), 1_048_576);
     assert_eq!(capped["next_offset"], 1_048_576);
     let default = get_json(&app, &token, &format!("{base}?stream=stdout")).await;
@@ -1378,7 +1402,12 @@ async fn run_log_reads_legacy_inline_output() {
     let p = get_json(&app, &token, &format!("{base}?stream=stdout&limit=2")).await;
     assert_eq!(p["data"], "h");
     assert_eq!(p["next_offset"], 1);
-    let p = get_json(&app, &token, &format!("{base}?stream=stdout&offset=1&limit=2")).await;
+    let p = get_json(
+        &app,
+        &token,
+        &format!("{base}?stream=stdout&offset=1&limit=2"),
+    )
+    .await;
     assert_eq!(p["data"], "é");
     cleanup_db(&path);
 }
@@ -2278,6 +2307,227 @@ async fn enable_task_surfaces_systemd_install_failure() {
         "error should describe the systemd failure, got: {}",
         error
     );
+
+    cleanup_db(&path);
+}
+
+/// Send a JSON request and return (status, parsed body or Null).
+async fn send_json(
+    app: &axum::Router,
+    token: &str,
+    method: http::Method,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(http::header::AUTHORIZATION, auth_header(token));
+    let body = match body {
+        Some(b) => {
+            req = req.header(http::header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_string(&b).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let response = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+#[tokio::test]
+async fn trigger_starts_systemd_service_and_rejects_active_runs() {
+    let (app, path, mock) = setup_app().await;
+    let token = login(&app).await;
+    let id = create_enabled_task(&app, &token, "trigger-me").await;
+
+    let uri = format!("/api/v1/tasks/{id}/trigger");
+    let (status, _) = send_json(&app, &token, http::Method::POST, &uri, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(mock
+        .get_calls()
+        .contains(&"start_service:trigger-me".to_string()));
+
+    mock.set_service_active("trigger-me");
+    let (status, body) = send_json(&app, &token, http::Method::POST, &uri, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["error"].as_str().unwrap().contains("already running"));
+    let starts = mock
+        .get_calls()
+        .iter()
+        .filter(|c| c.starts_with("start_service:"))
+        .count();
+    assert_eq!(starts, 1, "a running task must not be started again");
+
+    cleanup_db(&path);
+}
+
+#[tokio::test]
+async fn schedule_preview_returns_next_runs_and_validates() {
+    let (app, path, mock) = setup_app().await;
+    let token = login(&app).await;
+
+    let body = get_json(
+        &app,
+        &token,
+        "/api/v1/schedule/preview?schedule=daily&count=3",
+    )
+    .await;
+    assert_eq!(body["next_runs"].as_array().unwrap().len(), 3);
+    assert!(mock
+        .get_calls()
+        .contains(&"preview_calendar:daily:3".to_string()));
+
+    mock.set_schedule_invalid("bogus");
+    for uri in [
+        "/api/v1/schedule/preview?schedule=bogus",
+        "/api/v1/schedule/preview",
+        "/api/v1/schedule/preview?schedule=daily&count=0",
+        "/api/v1/schedule/preview?schedule=daily&count=1000",
+    ] {
+        let (status, _) = send_json(&app, &token, http::Method::GET, uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+
+    cleanup_db(&path);
+}
+
+#[tokio::test]
+async fn task_put_null_clears_and_absent_keeps() {
+    let (app, path, _mock) = setup_app().await;
+    let token = login(&app).await;
+
+    let (status, task) = send_json(
+        &app,
+        &token,
+        http::Method::POST,
+        "/api/v1/tasks",
+        Some(serde_json::json!({
+            "name": "tri-state",
+            "command": "echo hi",
+            "schedule": "daily",
+            "description": "desc",
+            "timeout_secs": 30,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(task["retry_delay_secs"], 60, "default retry delay is 60");
+    let uri = format!("/api/v1/tasks/{}", task["id"].as_str().unwrap());
+
+    // Absent fields are kept.
+    let (status, t) = send_json(
+        &app,
+        &token,
+        http::Method::PUT,
+        &uri,
+        Some(serde_json::json!({"command": "echo changed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(t["timeout_secs"], 30);
+    assert_eq!(t["description"], "desc");
+
+    // Explicit null clears.
+    let (status, t) = send_json(
+        &app,
+        &token,
+        http::Method::PUT,
+        &uri,
+        Some(serde_json::json!({"timeout_secs": null, "description": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(t["timeout_secs"].is_null());
+    assert_eq!(t["description"], "");
+
+    // Bad numbers / names are rejected.
+    for body in [
+        serde_json::json!({"timeout_secs": 0}),
+        serde_json::json!({"max_retries": -1}),
+        serde_json::json!({"name": "   "}),
+        serde_json::json!({"name": "bad\nname"}),
+    ] {
+        let (status, _) =
+            send_json(&app, &token, http::Method::PUT, &uri, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    // Summaries include the command.
+    let list = get_json(&app, &token, "/api/v1/tasks").await;
+    assert_eq!(list[0]["command"], "echo changed");
+
+    cleanup_db(&path);
+}
+
+#[tokio::test]
+async fn hook_put_null_clears_timeout() {
+    let (app, path, _mock) = setup_app().await;
+    let token = login(&app).await;
+    let task_id = create_enabled_task(&app, &token, "hook-null").await;
+
+    let (status, hook) = send_json(
+        &app,
+        &token,
+        http::Method::POST,
+        &format!("/api/v1/tasks/{task_id}/hooks"),
+        Some(serde_json::json!({"hook_type": "on_failure", "command": "true", "timeout_secs": 10})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let uri = format!("/api/v1/hooks/{}", hook["id"].as_str().unwrap());
+
+    let (_, h) = send_json(
+        &app,
+        &token,
+        http::Method::PUT,
+        &uri,
+        Some(serde_json::json!({"command": "false"})),
+    )
+    .await;
+    assert_eq!(h["timeout_secs"], 10);
+    let (_, h) = send_json(
+        &app,
+        &token,
+        http::Method::PUT,
+        &uri,
+        Some(serde_json::json!({"timeout_secs": null})),
+    )
+    .await;
+    assert!(h["timeout_secs"].is_null());
+
+    cleanup_db(&path);
+}
+
+#[tokio::test]
+async fn renaming_disabled_task_removes_old_units() {
+    let (app, path, mock) = setup_app().await;
+    let token = login(&app).await;
+    let id = create_enabled_task(&app, &token, "old-name").await;
+    let (status, _) = send_json(
+        &app,
+        &token,
+        http::Method::POST,
+        &format!("/api/v1/tasks/{id}/disable"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send_json(
+        &app,
+        &token,
+        http::Method::PUT,
+        &format!("/api/v1/tasks/{id}"),
+        Some(serde_json::json!({"name": "new-name"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(mock
+        .get_calls()
+        .contains(&"remove_task:old-name".to_string()));
 
     cleanup_db(&path);
 }

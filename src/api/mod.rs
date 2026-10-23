@@ -3,6 +3,7 @@ pub mod dashboard;
 pub mod events;
 pub mod hooks;
 pub mod middleware;
+pub mod patch;
 pub mod runs;
 pub mod settings;
 pub mod static_files;
@@ -59,6 +60,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks/{id}/enable", post(tasks::enable_task))
         .route("/api/v1/tasks/{id}/disable", post(tasks::disable_task))
         .route("/api/v1/tasks/{id}/trigger", post(tasks::trigger_task))
+        .route("/api/v1/schedule/preview", get(tasks::preview_schedule))
         // Hooks
         .route("/api/v1/hooks", get(hooks::list_all_hooks))
         .route("/api/v1/hooks/global", get(hooks::list_global_hooks))
@@ -72,7 +74,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{id}", get(runs::get_run))
         .route("/api/v1/runs/{id}/hooks", get(runs::list_hook_runs))
         .route("/api/v1/runs/{id}/log", get(runs::get_run_log))
-        .route("/api/v1/runs/{id}/log/download", get(runs::download_run_log))
+        .route(
+            "/api/v1/runs/{id}/log/download",
+            get(runs::download_run_log),
+        )
         .route("/api/v1/tasks/{id}/runs", get(runs::list_task_runs))
         // Dashboard
         .route("/api/v1/dashboard/summary", get(dashboard::summary))

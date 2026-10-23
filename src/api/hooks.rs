@@ -25,7 +25,9 @@ pub struct CreateHookRequest {
 pub struct UpdateHookRequest {
     pub hook_type: Option<String>,
     pub command: Option<String>,
-    pub timeout_secs: Option<i32>,
+    /// Absent keeps the current timeout; `null` clears it.
+    #[serde(default)]
+    pub timeout_secs: super::patch::Patch<i32>,
     pub run_order: Option<i32>,
 }
 
@@ -347,7 +349,7 @@ pub async fn update_hook(
         task_id: existing.task_id,
         hook_type,
         command: body.command.unwrap_or(existing.command),
-        timeout_secs: body.timeout_secs.or(existing.timeout_secs),
+        timeout_secs: body.timeout_secs.apply(existing.timeout_secs),
         run_order: body.run_order.unwrap_or(existing.run_order),
         created_at: existing.created_at,
     };

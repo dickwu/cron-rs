@@ -88,7 +88,7 @@ pub async fn run_import(options: ImportOptions) -> anyhow::Result<()> {
             description: candidate.description.clone(),
             enabled: options.enable,
             max_retries: 0,
-            retry_delay_secs: 5,
+            retry_delay_secs: crate::models::task::DEFAULT_RETRY_DELAY_SECS,
             timeout_secs: None,
             concurrency_policy: ConcurrencyPolicy::Skip,
             lock_key: None,
