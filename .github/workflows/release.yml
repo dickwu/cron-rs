@@ -9,18 +9,46 @@ permissions:
   contents: write
 
 jobs:
+  web:
+    # Static dashboard export, embedded by the `embed-web` flavour below.
+    name: Build dashboard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: dickwu/cron-rs-web
+          path: cron-rs-web
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+        working-directory: cron-rs-web
+      - run: npm run build
+        working-directory: cron-rs-web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-out
+          path: cron-rs-web/out
+
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.target }} (${{ matrix.flavour }})
+    needs: web
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - x86_64-unknown-linux-musl
+        flavour: [api, web]
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
+          - os: ubuntu-latest
+          - flavour: api
+            features: ''
+            prefix: cron-rs
+          - flavour: web
+            features: '--features embed-web'
+            prefix: cron-rs-web
 
     steps:
       - uses: actions/checkout@v4
@@ -39,21 +67,29 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
+      - name: Fetch dashboard export
+        if: matrix.flavour == 'web'
+        uses: actions/download-artifact@v4
+        with:
+          name: web-out
+          # rust-embed reads ../cron-rs-web/out relative to Cargo.toml
+          path: ${{ github.workspace }}/../cron-rs-web/out
+
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }} ${{ matrix.features }}
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
 
       - name: Package
         run: |
           cd target/${{ matrix.target }}/release
-          tar czf ../../../cron-rs-${{ matrix.target }}.tar.gz cron-rs
+          tar czf ../../../${{ matrix.prefix }}-${{ matrix.target }}.tar.gz cron-rs
           cd ../../..
 
       - uses: actions/upload-artifact@v4
         with:
-          name: cron-rs-${{ matrix.target }}
-          path: cron-rs-${{ matrix.target }}.tar.gz
+          name: ${{ matrix.prefix }}-${{ matrix.target }}
+          path: ${{ matrix.prefix }}-${{ matrix.target }}.tar.gz
 
   release:
     needs: build
@@ -63,6 +99,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: cron-rs-*
           merge-multiple: true
 
       - name: Create Release
