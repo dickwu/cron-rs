@@ -3,7 +3,8 @@
 //! The runner appends only new bytes as `(seq, stream, offsets, data)` rows;
 //! readers fetch byte ranges with `substr()` so neither side ever loads or
 //! rewrites a whole log. Runs created before 0.2.0 still hold their output in
-//! the legacy `job_runs.stdout/stderr` columns and are read from there lazily.
+//! the legacy `job_runs.stdout/stderr` columns and are read from there lazily
+//! until the daemon's background [`convert_legacy_batch`] pass chunks them.
 
 use libsql::Connection;
 use serde::{Deserialize, Serialize};
@@ -389,6 +390,90 @@ async fn read_chunks(
         out.extend_from_slice(&piece);
     }
     Ok((begin, out))
+}
+
+/// Convert up to `batch` finished pre-0.2.0 runs from the legacy inline
+/// `job_runs.stdout/stderr` columns into `run_output` chunks, one transaction
+/// per run. Returns how many runs were converted (0 = nothing left).
+///
+/// Why: SQLite stores those (up to 1 MiB) values inline, so every summary
+/// column that comes after them (`status`, `stdout_bytes`, …) costs a walk of
+/// the overflow-page chain. Until converted, list queries over old runs stay
+/// O(output size). Running/retrying runs are skipped: an older runner may
+/// still be writing their legacy columns. "combined" is stdout followed by
+/// stderr, matching [`read_legacy`].
+pub async fn convert_legacy_batch(conn: &Connection, batch: i64) -> Result<usize, DbError> {
+    let mut rows = conn
+        .query(
+            "SELECT id FROM job_runs
+             WHERE output_chunked = 0 AND status NOT IN ('running', 'retrying')
+             LIMIT ?1",
+            [batch.max(1)],
+        )
+        .await?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await? {
+        ids.push(row.get::<String>(0)?);
+    }
+    drop(rows);
+
+    for id in &ids {
+        let tx = conn.transaction().await?;
+        let mut rows = tx
+            .query(
+                "SELECT CAST(stdout AS BLOB), CAST(stderr AS BLOB), started_at FROM job_runs
+                 WHERE id = ?1 AND output_chunked = 0 AND status NOT IN ('running', 'retrying')",
+                [id.as_str()],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            continue; // pruned or started meanwhile; tx rolls back on drop
+        };
+        let stdout = row.get::<Option<Vec<u8>>>(0)?.unwrap_or_default();
+        let stderr = row.get::<Option<Vec<u8>>>(1)?.unwrap_or_default();
+        let ts = row.get::<String>(2)?;
+        drop(rows);
+
+        let mut seq = 0i64;
+        let mut combined = 0i64;
+        for (stream, data) in [
+            (OutputStream::Stdout, &stdout),
+            (OutputStream::Stderr, &stderr),
+        ] {
+            let mut offset = 0i64;
+            for piece in data.chunks(MAX_CHUNK_BYTES) {
+                let len = piece.len() as i64;
+                tx.execute(
+                    "INSERT INTO run_output (run_id, seq, stream, start_offset, end_offset, cstart, cend, ts, data)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    libsql::params![
+                        id.as_str(),
+                        seq,
+                        stream.as_str(),
+                        offset,
+                        offset + len,
+                        combined,
+                        combined + len,
+                        ts.as_str(),
+                        piece.to_vec()
+                    ],
+                )
+                .await?;
+                seq += 1;
+                offset += len;
+                combined += len;
+            }
+        }
+        tx.execute(
+            "UPDATE job_runs SET stdout = '', stderr = '', output_chunked = 1,
+                 stdout_bytes = ?2, stderr_bytes = ?3
+             WHERE id = ?1",
+            libsql::params![id.as_str(), stdout.len() as i64, stderr.len() as i64],
+        )
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(ids.len())
 }
 
 /// Pre-0.2.0 runs: output lives in job_runs.stdout/stderr (each already capped

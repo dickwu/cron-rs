@@ -1455,6 +1455,95 @@ async fn run_log_reads_legacy_inline_output() {
 }
 
 #[tokio::test]
+async fn legacy_inline_output_is_converted_to_chunks() {
+    let (app, path, _mock) = setup_app().await;
+    let token = login(&app).await;
+    let task_id = create_enabled_task(&app, &token, "legacy-convert").await;
+    let database = db::Database::new(&path).await.unwrap();
+    let conn = database.connect().await.unwrap();
+    let legacy = |stdout: String, status: JobRunStatus| JobRun {
+        id: String::new(),
+        task_id: task_id.clone(),
+        started_at: String::new(),
+        finished_at: Some(chrono::Utc::now().to_rfc3339()),
+        exit_code: Some(0),
+        stdout,
+        stderr: "warn\n".to_string(),
+        status,
+        attempt: 1,
+        duration_ms: Some(1),
+    };
+    // > MAX_CHUNK_BYTES so it splits into several chunks.
+    let big: String = (0..700_000)
+        .map(|i| (b'a' + (i % 26) as u8) as char)
+        .collect();
+    let done = db::runs::create_job_run(&conn, &legacy(big.clone(), JobRunStatus::Success))
+        .await
+        .unwrap();
+    let running = db::runs::create_job_run(&conn, &legacy("x".into(), JobRunStatus::Running))
+        .await
+        .unwrap();
+
+    let base = format!("/api/v1/runs/{}/log", done.id);
+    let urls = [
+        format!("{base}?stream=stdout&offset=262140&limit=20"),
+        format!("{base}?stream=combined&tail=10"),
+        format!("{base}?stream=stderr"),
+    ];
+    let mut before = Vec::new();
+    for u in &urls {
+        before.push(get_json(&app, &token, u).await);
+    }
+
+    assert_eq!(
+        db::output::convert_legacy_batch(&conn, 10).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        db::output::convert_legacy_batch(&conn, 10).await.unwrap(),
+        0
+    );
+
+    for (u, b) in urls.iter().zip(&before) {
+        assert_eq!(&get_json(&app, &token, u).await, b, "{u}");
+    }
+    let mut rows = conn
+        .query(
+            "SELECT output_chunked, length(stdout), stdout_bytes,
+                    (SELECT COUNT(*) FROM run_output WHERE run_id = job_runs.id)
+             FROM job_runs WHERE id = ?1",
+            [done.id.as_str()],
+        )
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 1);
+    assert_eq!(row.get::<i64>(1).unwrap(), 0, "inline output cleared");
+    assert_eq!(row.get::<i64>(2).unwrap(), 700_000);
+    assert_eq!(
+        row.get::<i64>(3).unwrap(),
+        3 + 1,
+        "3 stdout chunks + stderr"
+    );
+    drop(rows);
+
+    // A run an old runner may still be writing is left alone.
+    let mut rows = conn
+        .query(
+            "SELECT output_chunked FROM job_runs WHERE id = ?1",
+            [running.id.as_str()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        0
+    );
+
+    cleanup_db(&path);
+}
+
+#[tokio::test]
 async fn run_hook_runs_route_returns_hook_runs() {
     let (app, path, _mock) = setup_app().await;
     let token = login(&app).await;

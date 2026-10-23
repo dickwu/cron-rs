@@ -52,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
             let db_arc = Arc::new(database);
             event_poller::spawn(db_arc.clone(), event_bus.clone());
             pruner::spawn(db_arc.clone());
+            pruner::spawn_legacy_output_conversion(db_arc.clone());
 
             // Orphan sweep: marks runs whose runner died as crashed, once at
             // startup and then periodically. Live runs survive daemon restarts.

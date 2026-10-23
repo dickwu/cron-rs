@@ -14,6 +14,42 @@ pub fn spawn(db: Arc<Database>) {
     tokio::spawn(async move { run(db).await });
 }
 
+/// Runs converted per batch by [`spawn_legacy_output_conversion`].
+const LEGACY_BATCH: i64 = 50;
+
+/// Background, incremental conversion of pre-0.2.0 inline run output into
+/// `run_output` chunks (see [`db::output::convert_legacy_batch`]). Done in
+/// small batches after startup instead of inside migration 010 so upgrading a
+/// large database does not block the daemon for minutes; reads work the whole
+/// time because unconverted runs are served from the legacy columns.
+pub fn spawn_legacy_output_conversion(db: Arc<Database>) {
+    tokio::spawn(async move {
+        let conn = match db.connect().await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("legacy output conversion: cannot connect: {:#}", e);
+                return;
+            }
+        };
+        let mut total = 0usize;
+        loop {
+            match db::output::convert_legacy_batch(&conn, LEGACY_BATCH).await {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) => {
+                    warn!("legacy output conversion stopped: {}", e);
+                    break;
+                }
+            }
+            // Leave room for API and runner writes between batches.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if total > 0 {
+            info!("converted {} pre-0.2.0 run(s) to chunked output", total);
+        }
+    });
+}
+
 async fn run(db: Arc<Database>) {
     let mut interval = tokio::time::interval(PRUNE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
