@@ -3,7 +3,9 @@
 //! Runs are written by separate `cron-rs run` processes, so the daemon polls
 //! the database once a second. Memory is bounded: only runs that are still
 //! active or started within [`RECENT_WINDOW`] (at most [`MAX_TRACKED`]) are
-//! tracked, and events never carry stdout/stderr.
+//! tracked, and events never carry stdout/stderr: `run_output` only says
+//! how many bytes an active run has written so clients fetch the new range
+//! from `/runs/{id}/log`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -33,8 +35,8 @@ fn is_terminal(status: &str) -> bool {
 /// Pure state machine so it can be unit-tested without a database.
 #[derive(Default)]
 pub struct PollerState {
-    /// run id -> (status, attempt)
-    runs: HashMap<String, (String, i32)>,
+    /// run id -> (status, attempt, stdout_bytes + stderr_bytes)
+    runs: HashMap<String, (String, i32, i64)>,
     /// task id -> (updated_at, enabled)
     tasks: HashMap<String, (String, bool)>,
     /// hook runs already announced (or seen finished at startup)
@@ -52,6 +54,7 @@ impl PollerState {
         let mut next = HashMap::with_capacity(runs.len());
         for run in runs {
             let status = run.status.to_string();
+            let bytes = run.stdout_bytes + run.stderr_bytes;
             let prev = self.runs.get(&run.id);
             if emit {
                 match prev {
@@ -65,7 +68,7 @@ impl PollerState {
                             }
                         }
                     }
-                    Some((p, attempt)) if *p != status || *attempt != run.attempt => {
+                    Some((p, attempt, _)) if *p != status || *attempt != run.attempt => {
                         if *p != status && is_terminal(&status) {
                             if let Some(ev) = terminal_event(&status) {
                                 events.push((ev, json!({ "run": run })));
@@ -73,10 +76,22 @@ impl PollerState {
                         }
                         events.push(("run_updated", json!({ "run": run })));
                     }
+                    Some((_, _, prev_bytes)) if bytes > *prev_bytes && !is_terminal(&status) => {
+                        events.push((
+                            "run_output",
+                            json!({
+                                "run_id": run.id,
+                                "task_id": run.task_id,
+                                "stdout_bytes": run.stdout_bytes,
+                                "stderr_bytes": run.stderr_bytes,
+                                "next_offset": bytes,
+                            }),
+                        ));
+                    }
                     _ => {}
                 }
             }
-            next.insert(run.id.clone(), (status, run.attempt));
+            next.insert(run.id.clone(), (status, run.attempt, bytes));
         }
         self.runs = next;
         events
@@ -87,7 +102,7 @@ impl PollerState {
     pub fn active_run_ids(&self) -> Vec<String> {
         self.runs
             .iter()
-            .filter(|(_, (s, _))| !is_terminal(s))
+            .filter(|(_, (s, _, _))| !is_terminal(s))
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -317,6 +332,29 @@ mod tests {
         assert!(st
             .observe_runs(vec![run("a", JobRunStatus::Timeout, 2)], true)
             .is_empty());
+    }
+
+    #[test]
+    fn growing_output_of_active_run_emits_run_output() {
+        let mut st = PollerState::default();
+        st.observe_runs(vec![run("a", JobRunStatus::Running, 1)], false);
+        // No growth: nothing.
+        assert!(st
+            .observe_runs(vec![run("a", JobRunStatus::Running, 1)], true)
+            .is_empty());
+        let mut r = run("a", JobRunStatus::Running, 1);
+        r.stdout_bytes = 100;
+        r.stderr_bytes = 5;
+        let ev = st.observe_runs(vec![r.clone()], true);
+        assert_eq!(names(&ev), vec!["run_output"]);
+        assert_eq!(ev[0].1["run_id"], "a");
+        assert_eq!(ev[0].1["next_offset"], 105);
+        assert!(ev[0].1.get("data").is_none());
+        // Finishing with more output reports the outcome, not run_output.
+        r.status = JobRunStatus::Success;
+        r.stdout_bytes = 200;
+        let ev = st.observe_runs(vec![r], true);
+        assert_eq!(names(&ev), vec!["run_completed", "run_updated"]);
     }
 
     #[test]
