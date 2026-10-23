@@ -95,10 +95,11 @@ pub enum Commands {
     /// Diagnose common issues
     Doctor,
 
-    /// Regenerate systemd units from DB
+    /// Regenerate systemd units from DB and remove orphaned cron-rs units
     Regenerate {
-        /// Rewrite every unit file; currently this is the default behavior.
-        #[arg(long)]
+        /// Deprecated and ignored (regenerate always rewrites every unit);
+        /// still accepted so existing scripts keep working.
+        #[arg(long, hide = true)]
         rewrite_all: bool,
     },
 

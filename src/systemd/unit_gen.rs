@@ -2,10 +2,39 @@ use crate::models::Task;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Sanitize a task name into a valid systemd unit name component.
-/// Replace any char that isn't alphanumeric, dash, or underscore with a dash.
-/// Remove leading/trailing dashes.
-pub fn unit_name(task_name: &str) -> String {
+/// Maximum length of the sanitized task-name part of a unit name. systemd
+/// caps unit names at 255 bytes; keep well clear of that.
+const MAX_UNIT_COMPONENT_LEN: usize = 96;
+
+/// Unit name reserved for the long-running daemon service.
+const DAEMON_UNIT_NAME: &str = "cron-rs-daemon";
+
+/// True when `name` maps 1:1 onto a unit-name component: only ASCII
+/// alphanumerics, `-` and `_`, no leading/trailing `-`, and not too long.
+fn is_unit_safe(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_UNIT_COMPONENT_LEN
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Stable 32-bit FNV-1a hash used to disambiguate sanitized unit names.
+fn short_hash(input: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in input.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+/// Pre-0.2 unit naming: every unsafe char became `-` and dashes were
+/// trimmed. Distinct task names could collide ("a b", "a.b", "a-b"), and an
+/// all-symbol name produced the bare `cron-rs-` prefix.
+pub fn legacy_unit_name(task_name: &str) -> String {
     let sanitized: String = task_name
         .chars()
         .map(|c| {
@@ -16,8 +45,61 @@ pub fn unit_name(task_name: &str) -> String {
             }
         })
         .collect();
-    let trimmed = sanitized.trim_matches('-');
-    format!("cron-rs-{}", trimmed)
+    format!("cron-rs-{}", sanitized.trim_matches('-'))
+}
+
+/// Map a task name onto a systemd unit name (without suffix).
+///
+/// Names that are already unit-safe (`[A-Za-z0-9_-]`, no leading/trailing
+/// dash) keep the historical `cron-rs-<name>` form so existing installs keep
+/// their units. Any other name is sanitized *and* suffixed with a short hash
+/// of the original name, so distinct task names can never share a unit.
+pub fn unit_name(task_name: &str) -> String {
+    if is_unit_safe(task_name) {
+        return format!("cron-rs-{task_name}");
+    }
+    let sanitized: String = task_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut trimmed: String = sanitized.trim_matches('-').to_string();
+    trimmed.truncate(MAX_UNIT_COMPONENT_LEN);
+    let trimmed = trimmed.trim_end_matches('-');
+    let hash = short_hash(task_name);
+    if trimmed.is_empty() {
+        format!("cron-rs-{hash}")
+    } else {
+        format!("cron-rs-{trimmed}-{hash}")
+    }
+}
+
+/// Validate a task name for use as a cron-rs task. Returns a human readable
+/// reason when the name is unusable.
+pub fn validate_task_name(task_name: &str) -> Result<(), String> {
+    if task_name.trim().is_empty() {
+        return Err("Task name must not be empty".to_string());
+    }
+    if task_name != task_name.trim() {
+        return Err("Task name must not start or end with whitespace".to_string());
+    }
+    if task_name.chars().count() > 128 {
+        return Err("Task name must be at most 128 characters".to_string());
+    }
+    if task_name.chars().any(char::is_control) {
+        return Err("Task name must not contain control characters".to_string());
+    }
+    if unit_name(task_name) == DAEMON_UNIT_NAME {
+        return Err(format!(
+            "Task name '{task_name}' is reserved for the cron-rs daemon service"
+        ));
+    }
+    Ok(())
 }
 
 /// Return the .timer filename for the given task name.
@@ -35,9 +117,112 @@ pub fn daemon_service_filename() -> &'static str {
     "cron-rs-daemon.service"
 }
 
-pub const LOCK_DIR: &str = "/run/cron-rs/locks";
+/// Quote one argument for an `ExecStart=` command line.
+///
+/// `%` is a unit specifier and `$` triggers environment expansion, so both are
+/// doubled. Arguments containing whitespace, quotes, backslashes, `;` or
+/// control characters are wrapped in double quotes with C-style escapes.
+pub fn quote_exec_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\' | ';'));
+    let mut out = String::with_capacity(arg.len() + 2);
+    if needs_quotes {
+        out.push('"');
+    }
+    for c in arg.chars() {
+        match c {
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            '"' if needs_quotes => out.push_str("\\\""),
+            '\\' if needs_quotes => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32 & 0xff)),
+            c => out.push(c),
+        }
+    }
+    if needs_quotes {
+        out.push('"');
+    }
+    out
+}
+
+/// Quote a value for settings such as `Environment=` and `ReadWritePaths=`
+/// that split on whitespace and honor double quotes, but do not expand `$`.
+pub fn quote_setting_value(value: &str) -> String {
+    let needs_quotes = value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+    let escaped: String = value
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '%' => "%%".to_string(),
+            '"' if needs_quotes => "\\\"".to_string(),
+            '\\' if needs_quotes => "\\\\".to_string(),
+            c => c.to_string(),
+        })
+        .collect();
+    if needs_quotes {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
+    }
+}
+
+/// Make free text safe for a single-line unit setting such as
+/// `Description=`: control characters (including newlines, which would
+/// otherwise inject new directives) become spaces and `%` is escaped.
+pub fn sanitize_unit_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .replace('%', "%%")
+}
+
 pub const DEFAULT_LOCK_WAIT_SECS: u32 = 120;
 pub const STAFF_API_HYPERF_SANDBOX: &str = "staff-api-hyperf";
+/// Lock directory used when cron-rs runs as root (the system-wide location
+/// shared with root-managed companion units such as `staff-api.service`).
+pub const ROOT_LOCK_DIR: &str = "/run/cron-rs/locks";
+/// Default application root for the `staff-api-hyperf` sandbox profile;
+/// override with `CRON_RS_STAFF_API_DIR`.
+pub const DEFAULT_STAFF_API_DIR: &str = "/server/staff-api";
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Resolve the directory holding both shared `lock_key` flock files and the
+/// runner's per-task concurrency locks. One location is used for both so the
+/// generated units, the runner and `doctor` always agree:
+///
+/// 1. `CRON_RS_LOCK_DIR`, when set;
+/// 2. `/run/cron-rs/locks` when running as root (compatible with companion
+///    system units);
+/// 3. `$XDG_RUNTIME_DIR/cron-rs/locks` (always writable by a user manager);
+/// 4. `<db dir>/locks` as a last resort.
+pub fn lock_dir(db_path: &str) -> PathBuf {
+    if let Ok(dir) = std::env::var("CRON_RS_LOCK_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir.trim());
+        }
+    }
+    if is_root() {
+        return PathBuf::from(ROOT_LOCK_DIR);
+    }
+    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        if !runtime.trim().is_empty() {
+            return PathBuf::from(runtime.trim()).join("cron-rs").join("locks");
+        }
+    }
+    PathBuf::from(writable_db_dir(db_path)).join("locks")
+}
 
 /// Sanitize a lock key into a stable lock file name component.
 /// Lock keys intentionally keep underscores, unlike systemd unit names.
@@ -53,26 +238,37 @@ pub fn safe_lock_key(key: &str) -> String {
         .collect()
 }
 
-/// Resolve a task lock key to its shared flock path.
-pub fn lock_path(key: &str) -> PathBuf {
-    PathBuf::from(LOCK_DIR).join(format!("{}.lock", safe_lock_key(key)))
+/// Resolve a task lock key to its shared flock path inside `lock_dir`.
+pub fn lock_path_in(lock_dir: &Path, key: &str) -> PathBuf {
+    lock_dir.join(format!("{}.lock", safe_lock_key(key)))
 }
 
-/// Ensure the volatile lock directory exists.
-///
-/// The sticky world-writable mode lets root-managed units and app-specific
-/// service users share zero-byte lock files without requiring a deployment
-/// specific cron-rs group.
-pub fn ensure_lock_dir() -> anyhow::Result<()> {
-    std::fs::create_dir_all(LOCK_DIR)?;
+/// Resolve a task lock key to its shared flock path.
+pub fn lock_path(key: &str, db_path: &str) -> PathBuf {
+    lock_path_in(&lock_dir(db_path), key)
+}
 
+/// Ensure the lock directory exists.
+///
+/// The root-wide `/run/cron-rs/locks` gets sticky world-writable mode so
+/// root-managed units and app-specific service users can share zero-byte lock
+/// files. Per-user locations are created private (0700).
+pub fn ensure_lock_dir(db_path: &str) -> anyhow::Result<PathBuf> {
+    let dir = lock_dir(db_path);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(LOCK_DIR, std::fs::Permissions::from_mode(0o1777))?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        if dir == Path::new(ROOT_LOCK_DIR) {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777))?;
+        }
     }
-
-    Ok(())
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 pub fn supported_sandbox_profiles() -> &'static [&'static str] {
@@ -91,27 +287,41 @@ fn writable_db_dir(db_path: &str) -> String {
         .to_string()
 }
 
-fn sandbox_profile_content(profile: &str, db_path: &str) -> Option<String> {
+/// Application root for the `staff-api-hyperf` sandbox profile.
+pub fn staff_api_dir() -> String {
+    std::env::var("CRON_RS_STAFF_API_DIR")
+        .ok()
+        .map(|d| d.trim().trim_end_matches('/').to_string())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| DEFAULT_STAFF_API_DIR.to_string())
+}
+
+fn sandbox_profile_content(profile: &str, db_path: &str, lock_dir: &Path) -> Option<String> {
     match profile {
-        STAFF_API_HYPERF_SANDBOX => Some(format!(
-            "WorkingDirectory=/server/staff-api\n\
-             NoNewPrivileges=true\n\
-             PrivateTmp=true\n\
-             PrivateDevices=true\n\
-             ProtectSystem=strict\n\
-             ProtectKernelTunables=true\n\
-             ProtectKernelModules=true\n\
-             ProtectControlGroups=true\n\
-             ProtectClock=true\n\
-             ProtectHostname=true\n\
-             RestrictSUIDSGID=true\n\
-             RestrictRealtime=true\n\
-             LockPersonality=true\n\
-             SystemCallArchitectures=native\n\
-             ReadWritePaths={} {} /server/staff-api/runtime\n",
-            writable_db_dir(db_path),
-            LOCK_DIR
-        )),
+        STAFF_API_HYPERF_SANDBOX => {
+            let app_dir = staff_api_dir();
+            Some(format!(
+                "WorkingDirectory={}\n\
+                 NoNewPrivileges=true\n\
+                 PrivateTmp=true\n\
+                 PrivateDevices=true\n\
+                 ProtectSystem=strict\n\
+                 ProtectKernelTunables=true\n\
+                 ProtectKernelModules=true\n\
+                 ProtectControlGroups=true\n\
+                 ProtectClock=true\n\
+                 ProtectHostname=true\n\
+                 RestrictSUIDSGID=true\n\
+                 RestrictRealtime=true\n\
+                 LockPersonality=true\n\
+                 SystemCallArchitectures=native\n\
+                 ReadWritePaths={} {} {}\n",
+                sanitize_unit_text(&app_dir),
+                quote_setting_value(&writable_db_dir(db_path)),
+                quote_setting_value(&lock_dir.display().to_string()),
+                quote_setting_value(&format!("{app_dir}/runtime")),
+            ))
+        }
         _ => None,
     }
 }
@@ -204,23 +414,6 @@ pub fn stagger_second_for(tasks: &[Task], task_id: &str) -> Option<u8> {
     stagger_assignments(tasks).get(task_id).copied()
 }
 
-/// Generate the content of a systemd .timer unit file for the given task.
-#[allow(dead_code)]
-pub fn generate_timer_unit(task: &Task, stagger_second: Option<u8>) -> String {
-    generate_timer(&task.name, &task.schedule, stagger_second)
-}
-
-/// Generate the content of a systemd .service unit file for the given task.
-/// The service calls `cron-rs run --task-id <id> --task-name <name> --db-path <path>`.
-#[allow(dead_code)]
-pub fn generate_service_unit(task: &Task, db_path: &str) -> String {
-    let binary_path = std::env::current_exe()
-        .unwrap_or_else(|_| std::path::PathBuf::from("cron-rs"))
-        .to_string_lossy()
-        .to_string();
-    generate_service_for_task(task, &binary_path, db_path)
-}
-
 /// Detect whether an OnCalendar expression already carries an explicit timezone
 /// suffix. systemd accepts an optional zone as the last whitespace-separated
 /// token (e.g. `*-*-* 09:00:00 America/Vancouver`). Region/city zones contain
@@ -261,10 +454,11 @@ pub fn generate_timer(task_name: &str, schedule: &str, stagger_second: Option<u8
         Some(second) => apply_stagger_second(schedule, second),
         None => schedule.to_string(),
     };
-    let schedule = apply_timezone(&schedule);
+    let schedule = sanitize_unit_text(&apply_timezone(&schedule));
+    let description = sanitize_unit_text(task_name);
     format!(
         "[Unit]\n\
-         Description=cron-rs timer: {task_name}\n\
+         Description=cron-rs timer: {description}\n\
          \n\
          [Timer]\n\
          OnCalendar={schedule}\n\
@@ -274,17 +468,6 @@ pub fn generate_timer(task_name: &str, schedule: &str, stagger_second: Option<u8
          [Install]\n\
          WantedBy=timers.target\n"
     )
-}
-
-/// Generate a .service unit file content from raw parameters.
-#[allow(dead_code)]
-pub fn generate_service(
-    task_name: &str,
-    task_id: &str,
-    binary_path: &str,
-    db_path: &str,
-) -> String {
-    generate_service_with_options(task_name, task_id, binary_path, db_path, None, None)
 }
 
 /// Generate a .service unit file content for a task, including optional lock wrapping.
@@ -300,6 +483,10 @@ pub fn generate_service_for_task(task: &Task, binary_path: &str, db_path: &str) 
 }
 
 /// Generate a .service unit file content from raw parameters with optional flock wrapping.
+///
+/// Every interpolated value is quoted/escaped for systemd so task names with
+/// spaces, quotes, `%` or `$` reach `cron-rs run` verbatim and cannot inject
+/// extra directives.
 pub fn generate_service_with_options(
     task_name: &str,
     task_id: &str,
@@ -308,31 +495,47 @@ pub fn generate_service_with_options(
     lock_key: Option<&str>,
     sandbox_profile: Option<&str>,
 ) -> String {
-    let run_command = format!(
-        "{binary_path} run --task-id {task_id} --task-name {task_name} --db-path {db_path}"
-    );
+    let lock_dir = lock_dir(db_path);
+    let run_command = [
+        binary_path,
+        "run",
+        "--task-id",
+        task_id,
+        "--task-name",
+        task_name,
+        "--db-path",
+        db_path,
+    ]
+    .iter()
+    .map(|arg| quote_exec_arg(arg))
+    .collect::<Vec<_>>()
+    .join(" ");
     let exec_start = match lock_key {
         Some(key) if !key.trim().is_empty() => {
-            let path = lock_path(key);
+            let path = lock_path_in(&lock_dir, key);
             format!(
                 "/usr/bin/flock --exclusive --wait {DEFAULT_LOCK_WAIT_SECS} {} {run_command}",
-                path.display()
+                quote_exec_arg(&path.display().to_string())
             )
         }
         _ => run_command,
     };
     let sandbox = sandbox_profile
-        .and_then(|profile| sandbox_profile_content(profile, db_path))
+        .and_then(|profile| sandbox_profile_content(profile, db_path, &lock_dir))
         .unwrap_or_default();
+    let description = sanitize_unit_text(task_name);
+    let env_db = quote_setting_value(&format!("CRON_RS_DB={db_path}"));
+    let env_lock = quote_setting_value(&format!("CRON_RS_LOCK_DIR={}", lock_dir.display()));
 
     format!(
         "[Unit]\n\
-         Description=cron-rs task: {task_name}\n\
+         Description=cron-rs task: {description}\n\
          \n\
          [Service]\n\
          Type=oneshot\n\
          ExecStart={exec_start}\n\
-         Environment=CRON_RS_DB={db_path}\n\
+         Environment={env_db}\n\
+         Environment={env_lock}\n\
          {sandbox}\
          TimeoutStartSec=infinity\n"
     )
@@ -346,6 +549,20 @@ pub fn generate_daemon_service(
     config_dir: &str,
     db_path: &str,
 ) -> String {
+    let exec_start = [
+        binary_path,
+        "daemon",
+        "--host",
+        host,
+        "--port",
+        &port.to_string(),
+    ]
+    .iter()
+    .map(|arg| quote_exec_arg(arg))
+    .collect::<Vec<_>>()
+    .join(" ");
+    let env_config = quote_setting_value(&format!("CRON_RS_CONFIG_DIR={config_dir}"));
+    let env_db = quote_setting_value(&format!("CRON_RS_DB={db_path}"));
     format!(
         "[Unit]\n\
          Description=cron-rs daemon\n\
@@ -353,9 +570,9 @@ pub fn generate_daemon_service(
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={binary_path} daemon --host {host} --port {port}\n\
-         Environment=CRON_RS_CONFIG_DIR={config_dir}\n\
-         Environment=CRON_RS_DB={db_path}\n\
+         ExecStart={exec_start}\n\
+         Environment={env_config}\n\
+         Environment={env_db}\n\
          Restart=on-failure\n\
          RestartSec=5\n\
          \n\
@@ -375,17 +592,44 @@ mod tests {
 
     #[test]
     fn test_unit_name_with_spaces() {
-        assert_eq!(unit_name("my task"), "cron-rs-my-task");
+        let name = unit_name("my task");
+        assert!(name.starts_with("cron-rs-my-task-"));
+        assert_eq!(name, unit_name("my task"), "hash must be stable");
     }
 
     #[test]
     fn test_unit_name_with_special_chars() {
-        assert_eq!(unit_name("task@foo.bar"), "cron-rs-task-foo-bar");
+        assert!(unit_name("task@foo.bar").starts_with("cron-rs-task-foo-bar-"));
     }
 
     #[test]
     fn test_unit_name_leading_trailing_dashes() {
-        assert_eq!(unit_name("--task--"), "cron-rs-task");
+        assert_ne!(unit_name("--task--"), "cron-rs-task");
+        assert_eq!(legacy_unit_name("--task--"), "cron-rs-task");
+    }
+
+    #[test]
+    fn test_unit_name_long_names_are_bounded() {
+        let long = "x".repeat(300);
+        assert!(unit_name(&long).len() < 120);
+    }
+
+    #[test]
+    fn test_quote_exec_arg() {
+        assert_eq!(quote_exec_arg("plain"), "plain");
+        assert_eq!(quote_exec_arg("a b"), "\"a b\"");
+        assert_eq!(quote_exec_arg("100%"), "100%%");
+        assert_eq!(quote_exec_arg("$HOME"), "$$HOME");
+        assert_eq!(quote_exec_arg("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(quote_exec_arg("a\nb"), "\"a\\nb\"");
+        assert_eq!(quote_exec_arg(""), "\"\"");
+    }
+
+    #[test]
+    fn test_quote_setting_value() {
+        assert_eq!(quote_setting_value("K=v"), "K=v");
+        assert_eq!(quote_setting_value("K=a b"), "\"K=a b\"");
+        assert_eq!(quote_setting_value("K=$x%"), "K=$x%%");
     }
 
     #[test]
@@ -401,7 +645,9 @@ mod tests {
     #[test]
     fn test_lock_path_sanitizes_key() {
         assert_eq!(
-            lock_path("staff api/boot").display().to_string(),
+            lock_path_in(Path::new(ROOT_LOCK_DIR), "staff api/boot")
+                .display()
+                .to_string(),
             "/run/cron-rs/locks/staff_api_boot.lock"
         );
     }
@@ -557,11 +803,13 @@ mod tests {
 
     #[test]
     fn test_generate_service() {
-        let content = generate_service(
+        let content = generate_service_with_options(
             "backup",
             "abc-123",
             "/usr/bin/cron-rs",
             "/home/user/cron-rs.db",
+            None,
+            None,
         );
         assert!(content.contains("Description=cron-rs task: backup"));
         assert!(content.contains("Type=oneshot"));
@@ -580,7 +828,12 @@ mod tests {
             Some("staff-api-boot"),
             None,
         );
-        assert!(content.contains("ExecStart=/usr/bin/flock --exclusive --wait 120 /run/cron-rs/locks/staff-api-boot.lock /usr/bin/cron-rs run --task-id abc-123 --task-name backup --db-path /home/user/cron-rs.db"));
+        let lock = lock_path("staff-api-boot", "/home/user/cron-rs.db");
+        assert!(content.contains(&format!("ExecStart=/usr/bin/flock --exclusive --wait 120 {} /usr/bin/cron-rs run --task-id abc-123 --task-name backup --db-path /home/user/cron-rs.db", lock.display())));
+        assert!(content.contains(&format!(
+            "Environment=CRON_RS_LOCK_DIR={}",
+            lock_dir("/home/user/cron-rs.db").display()
+        )));
     }
 
     #[test]
@@ -596,7 +849,9 @@ mod tests {
 
         assert!(content.contains("WorkingDirectory=/server/staff-api"));
         assert!(content.contains("ProtectSystem=strict"));
-        assert!(content
-            .contains("ReadWritePaths=/root/cron-rs /run/cron-rs/locks /server/staff-api/runtime"));
+        assert!(content.contains(&format!(
+            "ReadWritePaths=/root/cron-rs {} /server/staff-api/runtime",
+            lock_dir("/root/cron-rs/cron-rs.db").display()
+        )));
     }
 }

@@ -20,6 +20,7 @@ struct MockSystemdManager {
     active_timers: Arc<Mutex<std::collections::HashSet<String>>>,
     invalid_schedules: Arc<Mutex<std::collections::HashSet<String>>>,
     install_failure: Arc<Mutex<Option<String>>>,
+    active_services: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl MockSystemdManager {
@@ -44,6 +45,14 @@ impl MockSystemdManager {
             .lock()
             .unwrap()
             .insert(schedule.to_string());
+    }
+
+    /// Report the task's oneshot service as active (a run in progress).
+    fn set_service_active(&self, task_name: &str) {
+        self.active_services
+            .lock()
+            .unwrap()
+            .insert(task_name.to_string());
     }
 
     /// Make install_task fail with the given message.
@@ -110,7 +119,7 @@ impl SystemdManager for MockSystemdManager {
             .lock()
             .unwrap()
             .push(format!("is_service_active:{}", task_name));
-        Ok(false)
+        Ok(self.active_services.lock().unwrap().contains(task_name))
     }
 
     async fn active_timer_names(&self) -> anyhow::Result<std::collections::HashSet<String>> {
@@ -133,6 +142,30 @@ impl SystemdManager for MockSystemdManager {
             );
         }
         Ok(())
+    }
+
+    async fn start_service(&self, task: &Task) -> anyhow::Result<()> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("start_service:{}", task.name));
+        Ok(())
+    }
+
+    async fn preview_calendar(&self, schedule: &str, count: u32) -> anyhow::Result<Vec<String>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("preview_calendar:{}:{}", schedule, count));
+        if self.invalid_schedules.lock().unwrap().contains(schedule) {
+            anyhow::bail!(
+                "Failed to parse calendar specification '{}': Invalid argument",
+                schedule
+            );
+        }
+        Ok((0..count)
+            .map(|i| format!("2030-01-{:02}T00:00:00Z", i + 1))
+            .collect())
     }
 }
 

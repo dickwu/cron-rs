@@ -47,11 +47,9 @@ pub async fn run_task(task_id: &str, task_name: &str, db_path: &str) -> anyhow::
         }
     };
 
-    // Derive lock directory from db_path's parent directory
-    let lock_dir = Path::new(db_path)
-        .parent()
-        .unwrap_or_else(|| Path::new("/tmp"))
-        .join("locks");
+    // Same directory as the generated units' `lock_key` flocks (the unit
+    // passes CRON_RS_LOCK_DIR explicitly so both always agree).
+    let lock_dir = crate::systemd::unit_gen::lock_dir(db_path);
 
     // 3. Check concurrency policy
     let _lock_guard;

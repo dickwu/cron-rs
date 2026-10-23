@@ -1,7 +1,7 @@
 pub mod ctl;
 pub mod unit_gen;
 
-pub use ctl::Systemctl;
+pub use ctl::{CalendarPreviewUnavailable, Systemctl};
 
 use crate::models::Task;
 
@@ -33,4 +33,13 @@ pub trait SystemdManager: Send + Sync {
     /// unit (including any `CRON_RS_TIMEZONE` suffix). Err carries a
     /// human-readable reason when systemd would reject the expression.
     async fn validate_calendar(&self, schedule: &str) -> anyhow::Result<()>;
+    /// Start the task's oneshot service now (manual trigger) without waiting
+    /// for it to finish. Going through systemd keeps the `lock_key` flock,
+    /// sandbox profile and cgroup of scheduled runs.
+    async fn start_service(&self, task: &Task) -> anyhow::Result<()>;
+    /// The next `count` elapse times of an OnCalendar expression (as it will
+    /// be rendered, including any `CRON_RS_TIMEZONE` suffix) in RFC3339 UTC.
+    /// Err when systemd rejects the expression; an error that downcasts to
+    /// [`ctl::CalendarPreviewUnavailable`] means previews are unsupported here.
+    async fn preview_calendar(&self, schedule: &str, count: u32) -> anyhow::Result<Vec<String>>;
 }

@@ -26,7 +26,7 @@ fn make_test_task(name: &str, schedule: &str) -> Task {
 #[test]
 fn t15_timer_has_correct_on_calendar() {
     let task = make_test_task("backup", "*-*-* 02:00:00");
-    let content = unit_gen::generate_timer_unit(&task, None);
+    let content = unit_gen::generate_timer(&task.name, &task.schedule, None);
 
     assert!(
         content.contains("OnCalendar=*-*-* 02:00:00"),
@@ -75,7 +75,8 @@ fn timer_with_daily_schedule() {
 #[test]
 fn t16_service_has_timeout_start_sec_infinity() {
     let task = make_test_task("long-task", "*-*-* *:00:00");
-    let content = unit_gen::generate_service_unit(&task, "/home/user/cron-rs.db");
+    let content =
+        unit_gen::generate_service_for_task(&task, "/usr/bin/cron-rs", "/home/user/cron-rs.db");
 
     assert!(
         content.contains("TimeoutStartSec=infinity"),
@@ -87,11 +88,13 @@ fn t16_service_has_timeout_start_sec_infinity() {
 // T17: Service file has correct binary path + task args
 #[test]
 fn t17_service_has_correct_exec_start() {
-    let content = unit_gen::generate_service(
+    let content = unit_gen::generate_service_with_options(
         "my-task",
         "abc-123",
         "/usr/local/bin/cron-rs",
         "/home/user/cron-rs.db",
+        None,
+        None,
     );
 
     assert!(
@@ -111,49 +114,94 @@ fn t17_service_has_correct_exec_start() {
     );
 }
 
-// T18: Unit file names sanitized (special chars)
+// T18: Unit file names sanitized (special chars) and collision-free
 #[test]
 fn t18_unit_names_sanitized() {
-    // Spaces become dashes
-    assert_eq!(unit_gen::unit_name("my task"), "cron-rs-my-task");
-
-    // Special chars become dashes
-    assert_eq!(unit_gen::unit_name("task@foo.bar"), "cron-rs-task-foo-bar");
-
-    // Leading/trailing dashes stripped
-    assert_eq!(unit_gen::unit_name("--task--"), "cron-rs-task");
-
-    // Already clean name
+    // Already clean names keep the historical form.
     assert_eq!(unit_gen::unit_name("clean-name"), "cron-rs-clean-name");
-
-    // Underscores preserved
     assert_eq!(unit_gen::unit_name("task_name"), "cron-rs-task_name");
 
-    // Complex name
-    assert_eq!(
-        unit_gen::unit_name("my task (v2) @daily!"),
-        "cron-rs-my-task--v2---daily"
+    // Unsafe names are sanitized and suffixed with a hash of the original.
+    let spaced = unit_gen::unit_name("my task");
+    assert!(spaced.starts_with("cron-rs-my-task-"), "{spaced}");
+    assert_eq!(spaced.len(), "cron-rs-my-task-".len() + 8);
+    let complex = unit_gen::unit_name("my task (v2) @daily!");
+    assert!(
+        complex.starts_with("cron-rs-my-task--v2---daily-"),
+        "{complex}"
     );
+
+    // Leading/trailing dashes no longer collapse onto another task's unit.
+    assert_ne!(unit_gen::unit_name("--task--"), unit_gen::unit_name("task"));
 }
 
-// Timer filename
 #[test]
-fn timer_filename_format() {
-    assert_eq!(unit_gen::timer_filename("backup"), "cron-rs-backup.timer");
-    assert_eq!(unit_gen::timer_filename("my task"), "cron-rs-my-task.timer");
+fn unit_names_do_not_collide() {
+    let names = ["a b", "a.b", "a-b", "a_b", "a/b", "a  b"];
+    let mut units: Vec<String> = names.iter().map(|n| unit_gen::unit_name(n)).collect();
+    units.sort();
+    units.dedup();
+    assert_eq!(units.len(), names.len(), "{units:?}");
 }
 
-// Service filename
 #[test]
-fn service_filename_format() {
-    assert_eq!(
-        unit_gen::service_filename("backup"),
-        "cron-rs-backup.service"
+fn all_symbol_names_get_a_real_unit_name() {
+    let unit = unit_gen::unit_name("!!!");
+    assert_ne!(unit, "cron-rs-");
+    assert!(unit.len() > "cron-rs-".len());
+    assert_ne!(unit_gen::unit_name("!!!"), unit_gen::unit_name("???"));
+}
+
+#[test]
+fn task_name_validation() {
+    assert!(unit_gen::validate_task_name("backup").is_ok());
+    assert!(unit_gen::validate_task_name("my task").is_ok());
+    assert!(unit_gen::validate_task_name("").is_err());
+    assert!(unit_gen::validate_task_name("   ").is_err());
+    assert!(unit_gen::validate_task_name(" padded").is_err());
+    assert!(unit_gen::validate_task_name("line\nbreak").is_err());
+    assert!(unit_gen::validate_task_name(&"x".repeat(129)).is_err());
+    assert!(unit_gen::validate_task_name("daemon").is_err());
+}
+
+#[test]
+fn service_quotes_unsafe_task_names() {
+    let content = unit_gen::generate_service_with_options(
+        "nightly backup 100% $HOME",
+        "abc-123",
+        "/usr/bin/cron-rs",
+        "/home/user/my dbs/cron-rs.db",
+        None,
+        None,
     );
-    assert_eq!(
-        unit_gen::service_filename("my task"),
-        "cron-rs-my-task.service"
+    assert!(
+        content.contains(
+            "ExecStart=/usr/bin/cron-rs run --task-id abc-123 --task-name \"nightly backup 100%% $$HOME\" --db-path \"/home/user/my dbs/cron-rs.db\""
+        ),
+        "{content}"
     );
+    assert!(content.contains("Environment=\"CRON_RS_DB=/home/user/my dbs/cron-rs.db\""));
+    assert!(content.contains("Description=cron-rs task: nightly backup 100%% $HOME"));
+}
+
+#[test]
+fn newlines_cannot_inject_directives() {
+    let name = "evil\nExecStartPre=/bin/rm -rf /";
+    let service = unit_gen::generate_service_with_options(
+        name,
+        "abc-123",
+        "/usr/bin/cron-rs",
+        "/tmp/cron-rs.db",
+        None,
+        None,
+    );
+    let timer = unit_gen::generate_timer(name, "daily", None);
+    for content in [service, timer] {
+        assert!(
+            !content.lines().any(|l| l.starts_with("ExecStartPre=")),
+            "{content}"
+        );
+    }
 }
 
 // Timer description includes task name
@@ -166,11 +214,13 @@ fn timer_description_includes_task_name() {
 // Service description includes task name
 #[test]
 fn service_description_includes_task_name() {
-    let content = unit_gen::generate_service(
+    let content = unit_gen::generate_service_with_options(
         "my-backup",
         "id-123",
         "/usr/bin/cron-rs",
         "/home/user/db.sqlite",
+        None,
+        None,
     );
     assert!(content.contains("Description=cron-rs task: my-backup"));
 }

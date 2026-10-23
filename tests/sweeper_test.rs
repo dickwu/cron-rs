@@ -51,6 +51,12 @@ impl SystemdManager for StubSystemd {
     async fn validate_calendar(&self, _schedule: &str) -> anyhow::Result<()> {
         Ok(())
     }
+    async fn start_service(&self, _task: &Task) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn preview_calendar(&self, _schedule: &str, _count: u32) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 fn temp_db_path() -> PathBuf {

@@ -1,14 +1,4 @@
-mod api;
-mod cli;
-mod config;
-mod db;
-mod event_bus;
-mod event_poller;
-mod models;
-mod pruner;
-mod runner;
-mod sweeper;
-mod systemd;
+use cron_rs::{api, cli, config, db, event_bus, event_poller, pruner, runner, sweeper, systemd};
 
 use std::sync::Arc;
 
@@ -43,7 +33,8 @@ async fn main() -> anyhow::Result<()> {
             let database = db::Database::new(&config.db_path).await?;
             database.run_migrations().await?;
 
-            if let Err(err) = systemd::unit_gen::ensure_lock_dir() {
+            if let Err(err) = systemd::unit_gen::ensure_lock_dir(&config.db_path.to_string_lossy())
+            {
                 warn!("Failed to prepare cron-rs lock directory: {}", err);
             }
 
@@ -136,7 +127,12 @@ async fn main() -> anyhow::Result<()> {
             cli::doctor::run_doctor().await?;
         }
         Commands::Regenerate { rewrite_all } => {
-            cli::doctor::run_regenerate(rewrite_all).await?;
+            if rewrite_all {
+                eprintln!(
+                    "note: --rewrite-all is deprecated; regenerate always rewrites every unit"
+                );
+            }
+            cli::doctor::run_regenerate().await?;
         }
         Commands::Run {
             task_id,
