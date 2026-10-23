@@ -216,6 +216,28 @@ pub async fn list_run_page(
     limit: i64,
 ) -> Result<(Vec<JobRunSummary>, Option<String>), DbError> {
     let limit = limit.max(1);
+    let (sql, params) = run_page_sql(filter, cursor, limit);
+    let mut rows = conn.query(&sql, params).await?;
+    let mut runs = Vec::new();
+    while let Some(row) = rows.next().await? {
+        runs.push(JobRunSummary::from_row(&row)?);
+    }
+    let next = if runs.len() as i64 > limit {
+        runs.truncate(limit as usize);
+        runs.last().map(|r| r.id.clone())
+    } else {
+        None
+    };
+    Ok((runs, next))
+}
+
+/// SQL + params for [`list_run_page`] (fetches `limit + 1` rows to detect a
+/// next page). Public so tests can `EXPLAIN QUERY PLAN` the exact query.
+pub fn run_page_sql(
+    filter: RunFilter<'_>,
+    cursor: Option<&RunCursor>,
+    limit: i64,
+) -> (String, Vec<libsql::Value>) {
     let (mut sql, mut params) = filter.where_clause();
     match cursor {
         Some(RunCursor::After { started_at, id }) => {
@@ -230,20 +252,8 @@ pub async fn list_run_page(
         None => {}
     }
     sql.push_str(" ORDER BY started_at DESC, id DESC LIMIT ?");
-    params.push(libsql::Value::Integer(limit + 1));
-
-    let mut rows = conn.query(&sql, params).await?;
-    let mut runs = Vec::new();
-    while let Some(row) = rows.next().await? {
-        runs.push(JobRunSummary::from_row(&row)?);
-    }
-    let next = if runs.len() as i64 > limit {
-        runs.truncate(limit as usize);
-        runs.last().map(|r| r.id.clone())
-    } else {
-        None
-    };
-    Ok((runs, next))
+    params.push(libsql::Value::Integer(limit.max(1) + 1));
+    (sql, params)
 }
 
 /// Update an existing job run's status/exit/timing fields. Output is written

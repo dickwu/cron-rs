@@ -928,3 +928,55 @@ async fn hook_delete_cascades_hook_runs() {
     assert_eq!(n, 0);
     cleanup_db(&path);
 }
+
+/// The run list queries must be served by the `(…, started_at, id)` indexes:
+/// no full table scan and no temp B-tree sort, whatever the filter/cursor.
+#[tokio::test]
+async fn run_page_queries_use_indexes() {
+    use db::runs::{run_page_sql, RunCursor, RunFilter};
+
+    let (database, path) = setup_db().await;
+    let conn = database.connect().await.unwrap();
+    conn.execute("ANALYZE", ()).await.unwrap();
+
+    let after = RunCursor::After {
+        started_at: "2026-01-01T00:00:00Z".into(),
+        id: "x".into(),
+    };
+    let before = RunCursor::Before("2026-01-01T00:00:00Z".into());
+    let filters = [
+        RunFilter::default(),
+        RunFilter {
+            task_id: Some("t"),
+            ..Default::default()
+        },
+        RunFilter {
+            status: Some("failed"),
+            ..Default::default()
+        },
+    ];
+    for filter in filters {
+        for cursor in [None, Some(&after), Some(&before)] {
+            let (sql, params) = run_page_sql(filter, cursor, 50);
+            let mut rows = conn
+                .query(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+                .await
+                .unwrap();
+            let mut plan = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                plan.push(row.get::<String>(3).unwrap());
+            }
+            let plan = plan.join(" | ");
+            assert!(
+                plan.contains("USING INDEX") || plan.contains("USING COVERING INDEX"),
+                "{filter:?} {cursor:?}: no index used: {plan}"
+            );
+            assert!(
+                !plan.contains("TEMP B-TREE"),
+                "{filter:?} {cursor:?}: sort not satisfied by index: {plan}"
+            );
+        }
+    }
+
+    cleanup_db(&path);
+}
