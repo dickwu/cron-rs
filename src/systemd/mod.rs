@@ -6,6 +6,9 @@ pub use ctl::{CalendarPreviewUnavailable, Systemctl};
 use crate::models::Task;
 
 /// Trait for systemd operations. Allows mocking in tests.
+// `#[async_trait]` adds `#[must_use]` to methods returning `anyhow::Result`,
+// which newer clippy flags as `double_must_use`; the lint is noise here.
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait SystemdManager: Send + Sync {
     /// Install a task: generate timer + service files, reload daemon, enable &
