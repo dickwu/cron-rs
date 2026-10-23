@@ -30,6 +30,7 @@ http-body-util = "0.1"
 rust-embed = { version = "8", optional = true }
 mime_guess = "2"
 tokio-stream = { version = "0.1", features = ["sync"] }
+rpassword = "7"
 
 [features]
 default = []

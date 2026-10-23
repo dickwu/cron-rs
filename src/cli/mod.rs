@@ -1,7 +1,9 @@
+pub mod client;
 pub mod doctor;
 pub mod hook;
 pub mod import;
 pub mod init;
+pub mod local;
 pub mod runs;
 pub mod service;
 pub mod task;
@@ -32,9 +34,17 @@ pub enum Commands {
         /// Admin username to write to config
         #[arg(long)]
         username: Option<String>,
-        /// Admin password to hash and write to config
-        #[arg(long)]
+        /// Admin password (deprecated: visible in `ps` and shell history;
+        /// prefer the prompt or --password-stdin)
+        #[arg(long, conflicts_with = "password_stdin")]
         password: Option<String>,
+        /// Read the admin password from stdin (no confirmation prompt)
+        #[arg(long)]
+        password_stdin: bool,
+        /// Overwrite an existing .env without asking (new JWT secret: all
+        /// issued tokens become invalid)
+        #[arg(long)]
+        force: bool,
         /// API bind address to write to config, e.g. 0.0.0.0 for SSH-hosted use
         #[arg(long)]
         host: Option<String>,
@@ -47,6 +57,26 @@ pub enum Commands {
         /// Database path to write, defaults to <config-dir>/cron-rs.db
         #[arg(long)]
         db_path: Option<String>,
+    },
+
+    /// Log in to the daemon and save the token (~/.config/cron-rs/token, mode 0600)
+    Login {
+        /// Username (defaults to CRON_RS_USERNAME / admin)
+        #[arg(long)]
+        username: Option<String>,
+        /// Read the password from stdin instead of prompting
+        #[arg(long)]
+        password_stdin: bool,
+    },
+
+    /// Change the admin password stored in <config-dir>/.env
+    Passwd {
+        /// Read the new password from stdin instead of prompting
+        #[arg(long)]
+        password_stdin: bool,
+        /// Also generate a new JWT secret, invalidating every issued token
+        #[arg(long)]
+        rotate_secret: bool,
     },
 
     /// Import existing crontab and systemd timer entries into cron-rs
@@ -152,56 +182,11 @@ pub enum TaskCommands {
     /// List all tasks
     List,
     /// Create a new task
-    Create {
-        /// Task name
-        name: String,
-        #[arg(long)]
-        command: String,
-        #[arg(long)]
-        schedule: String,
-        #[arg(long)]
-        description: Option<String>,
-        #[arg(long)]
-        max_retries: Option<i32>,
-        #[arg(long)]
-        retry_delay_secs: Option<i32>,
-        #[arg(long)]
-        timeout_secs: Option<i32>,
-        #[arg(long)]
-        concurrency_policy: Option<String>,
-        #[arg(long)]
-        lock_key: Option<String>,
-        #[arg(long)]
-        sandbox_profile: Option<String>,
-    },
+    Create(TaskCreateArgs),
     /// Show a task by name or id
     Show { name_or_id: String },
     /// Edit a task
-    Edit {
-        name_or_id: String,
-        #[arg(long)]
-        command: Option<String>,
-        #[arg(long)]
-        schedule: Option<String>,
-        #[arg(long)]
-        description: Option<String>,
-        #[arg(long)]
-        max_retries: Option<i32>,
-        #[arg(long)]
-        retry_delay_secs: Option<i32>,
-        #[arg(long)]
-        timeout_secs: Option<i32>,
-        #[arg(long)]
-        concurrency_policy: Option<String>,
-        #[arg(long, conflicts_with = "no_lock_key")]
-        lock_key: Option<String>,
-        #[arg(long)]
-        no_lock_key: bool,
-        #[arg(long, conflicts_with = "no_sandbox_profile")]
-        sandbox_profile: Option<String>,
-        #[arg(long)]
-        no_sandbox_profile: bool,
-    },
+    Edit(TaskEditArgs),
     /// Delete a task
     Delete { name_or_id: String },
     /// Enable a task
@@ -210,6 +195,196 @@ pub enum TaskCommands {
     Disable { name_or_id: String },
     /// Trigger a task to run immediately
     Trigger { name_or_id: String },
+}
+
+/// Tag flags shared by `task create` / `task edit`. `--tag` is repeatable and
+/// `--tags` takes a comma-separated list; both may be combined.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct TagArgs {
+    /// Add a tag (repeatable)
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tag: Vec<String>,
+    /// Comma-separated tags, e.g. --tags backup,nightly
+    #[arg(long, value_name = "A,B", value_delimiter = ',')]
+    pub tags: Vec<String>,
+}
+
+impl TagArgs {
+    /// Combined, trimmed tag list; None when no tag flag was given.
+    pub fn collect(&self) -> Option<Vec<String>> {
+        if self.tag.is_empty() && self.tags.is_empty() {
+            return None;
+        }
+        Some(
+            self.tag
+                .iter()
+                .chain(self.tags.iter())
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct TaskCreateArgs {
+    /// Task name
+    pub name: String,
+    #[arg(long)]
+    pub command: String,
+    #[arg(long)]
+    pub schedule: String,
+    #[arg(long)]
+    pub description: Option<String>,
+    #[command(flatten)]
+    pub tags: TagArgs,
+    #[arg(long)]
+    pub max_retries: Option<i32>,
+    #[arg(long)]
+    pub retry_delay_secs: Option<i32>,
+    #[arg(long)]
+    pub timeout_secs: Option<i32>,
+    #[arg(long)]
+    pub concurrency_policy: Option<String>,
+    #[arg(long)]
+    pub lock_key: Option<String>,
+    #[arg(long)]
+    pub sandbox_profile: Option<String>,
+    /// Skip the daemon: write the DB and systemd units directly, exactly as
+    /// the daemon would. Run as the daemon's user; no credentials needed.
+    #[arg(long)]
+    pub local: bool,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct TaskEditArgs {
+    pub name_or_id: String,
+    /// Rename the task
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long)]
+    pub command: Option<String>,
+    #[arg(long)]
+    pub schedule: Option<String>,
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Replace the task's tags with these (see also --clear-tags)
+    #[command(flatten)]
+    pub tags: TagArgs,
+    /// Remove all tags
+    #[arg(long, conflicts_with_all = ["tag", "tags"])]
+    pub clear_tags: bool,
+    #[arg(long)]
+    pub max_retries: Option<i32>,
+    #[arg(long)]
+    pub retry_delay_secs: Option<i32>,
+    #[arg(long, conflicts_with = "no_timeout")]
+    pub timeout_secs: Option<i32>,
+    /// Remove the timeout
+    #[arg(long)]
+    pub no_timeout: bool,
+    #[arg(long)]
+    pub concurrency_policy: Option<String>,
+    #[arg(long, conflicts_with = "no_lock_key")]
+    pub lock_key: Option<String>,
+    #[arg(long)]
+    pub no_lock_key: bool,
+    #[arg(long, conflicts_with = "no_sandbox_profile")]
+    pub sandbox_profile: Option<String>,
+    #[arg(long)]
+    pub no_sandbox_profile: bool,
+    /// Skip the daemon: write the DB and systemd units directly, exactly as
+    /// the daemon would. Run as the daemon's user; no credentials needed.
+    #[arg(long)]
+    pub local: bool,
+}
+
+impl TaskCreateArgs {
+    /// JSON body for POST /api/v1/tasks.
+    pub fn to_body(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "name": self.name,
+            "command": self.command,
+            "schedule": self.schedule,
+        });
+        let b = body.as_object_mut().unwrap();
+        if let Some(v) = &self.description {
+            b.insert("description".into(), v.clone().into());
+        }
+        if let Some(tags) = self.tags.collect() {
+            b.insert("tags".into(), tags.into());
+        }
+        if let Some(v) = self.max_retries {
+            b.insert("max_retries".into(), v.into());
+        }
+        if let Some(v) = self.retry_delay_secs {
+            b.insert("retry_delay_secs".into(), v.into());
+        }
+        if let Some(v) = self.timeout_secs {
+            b.insert("timeout_secs".into(), v.into());
+        }
+        if let Some(v) = &self.concurrency_policy {
+            b.insert("concurrency_policy".into(), v.clone().into());
+        }
+        if let Some(v) = &self.lock_key {
+            b.insert("lock_key".into(), v.clone().into());
+        }
+        if let Some(v) = &self.sandbox_profile {
+            b.insert("sandbox_profile".into(), v.clone().into());
+        }
+        body
+    }
+}
+
+impl TaskEditArgs {
+    /// JSON body for PUT /api/v1/tasks/{id}: absent flags stay absent
+    /// (keep), `--no-*` flags send null (clear).
+    pub fn to_body(&self) -> serde_json::Value {
+        use serde_json::Value;
+        let mut b = serde_json::Map::new();
+        if let Some(v) = &self.name {
+            b.insert("name".into(), v.clone().into());
+        }
+        if let Some(v) = &self.command {
+            b.insert("command".into(), v.clone().into());
+        }
+        if let Some(v) = &self.schedule {
+            b.insert("schedule".into(), v.clone().into());
+        }
+        if let Some(v) = &self.description {
+            b.insert("description".into(), v.clone().into());
+        }
+        if self.clear_tags {
+            b.insert("tags".into(), Value::Array(Vec::new()));
+        } else if let Some(tags) = self.tags.collect() {
+            b.insert("tags".into(), tags.into());
+        }
+        if let Some(v) = self.max_retries {
+            b.insert("max_retries".into(), v.into());
+        }
+        if let Some(v) = self.retry_delay_secs {
+            b.insert("retry_delay_secs".into(), v.into());
+        }
+        if self.no_timeout {
+            b.insert("timeout_secs".into(), Value::Null);
+        } else if let Some(v) = self.timeout_secs {
+            b.insert("timeout_secs".into(), v.into());
+        }
+        if let Some(v) = &self.concurrency_policy {
+            b.insert("concurrency_policy".into(), v.clone().into());
+        }
+        if self.no_lock_key {
+            b.insert("lock_key".into(), Value::Null);
+        } else if let Some(v) = &self.lock_key {
+            b.insert("lock_key".into(), v.clone().into());
+        }
+        if self.no_sandbox_profile {
+            b.insert("sandbox_profile".into(), Value::Null);
+        } else if let Some(v) = &self.sandbox_profile {
+            b.insert("sandbox_profile".into(), v.clone().into());
+        }
+        Value::Object(b)
+    }
 }
 
 #[derive(Debug, Subcommand)]

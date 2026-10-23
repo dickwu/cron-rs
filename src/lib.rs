@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod event_bus;
 pub mod event_poller;
+pub mod fsutil;
 pub mod models;
 pub mod pruner;
 pub mod runner;

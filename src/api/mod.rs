@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::sync::RwLock;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::error;
 
@@ -42,10 +42,13 @@ pub struct AppState {
 /// Build the Axum router with all routes.
 pub fn router(state: AppState) -> Router {
     let jwt_secret = state.config.jwt_secret.clone();
+    let cors = cors_layer(&state.config.cors_origin);
+    let login_limiter = Arc::new(auth::LoginLimiter::default());
 
     // Public routes (no auth required)
     let public_routes = Router::new()
         .route("/api/v1/auth/login", post(auth::login))
+        .layer(axum::Extension(login_limiter))
         .route("/api/v1/health", get(health));
 
     // Protected routes (auth required)
@@ -107,8 +110,32 @@ pub fn router(state: AppState) -> Router {
         // event-by-event.
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state)
+}
+
+/// CORS from `CRON_RS_CORS_ORIGIN`: unset → any origin (bearer tokens, no
+/// cookies, so this is not a CSRF vector); `none` → no CORS headers
+/// (same-origin only); otherwise the listed origins.
+fn cors_layer(origins: &[String]) -> CorsLayer {
+    let base = CorsLayer::new().allow_methods(Any).allow_headers(Any);
+    if origins.is_empty() || origins.iter().any(|o| o == "*") {
+        return base.allow_origin(Any);
+    }
+    if origins.iter().any(|o| o.eq_ignore_ascii_case("none")) {
+        return CorsLayer::new();
+    }
+    let values: Vec<axum::http::HeaderValue> = origins
+        .iter()
+        .filter_map(|o| match o.parse() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                tracing::warn!("ignoring invalid CRON_RS_CORS_ORIGIN entry '{}'", o);
+                None
+            }
+        })
+        .collect();
+    base.allow_origin(AllowOrigin::list(values))
 }
 
 /// GET /api/v1/health — unauthenticated health check

@@ -207,6 +207,7 @@ fn test_config(db_path: &Path) -> Config {
         token_expiry: "24h".to_string(),
         config_dir: PathBuf::from("/tmp"),
         timezone: String::new(),
+        cors_origin: Vec::new(),
     }
 }
 
@@ -2540,4 +2541,489 @@ async fn status_reports_timezone() {
     assert!(body["timezone"].as_str().is_some_and(|tz| !tz.is_empty()));
     assert!(body["task_count"].is_number());
     cleanup_db(&path);
+}
+
+async fn setup_app_with(config: Config) -> (axum::Router, PathBuf) {
+    let db_path = config.db_path.clone();
+    let database = db::Database::new(&db_path).await.unwrap();
+    database.run_migrations().await.unwrap();
+    let state = api::AppState {
+        db: Arc::new(database),
+        systemd: Arc::new(MockSystemdManager::new()),
+        config: Arc::new(config),
+        event_bus: cron_rs::event_bus::new(16),
+        dashboard_cache: Arc::new(tokio::sync::RwLock::new(
+            api::dashboard::DashboardCache::default(),
+        )),
+    };
+    (api::router(state), db_path)
+}
+
+async fn try_login(app: &axum::Router, password: &str) -> axum::response::Response {
+    let body = serde_json::json!({"username": "admin", "password": password});
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(http::Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn login_is_rate_limited_after_repeated_failures() {
+    let (app, path, _mock) = setup_app().await;
+    for _ in 0..api::auth::LOGIN_MAX_FAILURES {
+        assert_eq!(
+            try_login(&app, "nope").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    // Even the right password is refused while locked out.
+    let response = try_login(&app, "testpass123").await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+    cleanup_db(&path);
+}
+
+#[tokio::test]
+async fn empty_jwt_secret_is_rejected() {
+    let db_path = temp_db_path();
+    let mut config = test_config(&db_path);
+    config.jwt_secret = String::new();
+    assert!(config.validate_for_daemon().is_err());
+
+    // Even if the daemon were started anyway, protected routes refuse to
+    // accept tokens signed with an empty key.
+    let (app, path) = setup_app_with(config).await;
+    let forged = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &serde_json::json!({"sub": "admin", "exp": 4_000_000_000u64}),
+        &jsonwebtoken::EncodingKey::from_secret(b""),
+    )
+    .unwrap();
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/tasks")
+                .header(http::header::AUTHORIZATION, auth_header(&forged))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(response.status(), StatusCode::OK);
+    cleanup_db(&path);
+}
+
+async fn preflight(app: &axum::Router, origin: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(http::Method::OPTIONS)
+                .uri("/api/v1/tasks")
+                .header(http::header::ORIGIN, origin)
+                .header(http::header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cors_origin_env_restricts_allowed_origins() {
+    let db_path = temp_db_path();
+    let mut config = test_config(&db_path);
+    config.cors_origin = Config::parse_cors_origin("http://dash.example:3000/, http://other");
+    let (app, path) = setup_app_with(config).await;
+
+    let ok = preflight(&app, "http://dash.example:3000").await;
+    assert_eq!(
+        ok.headers()
+            .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap(),
+        "http://dash.example:3000"
+    );
+    let denied = preflight(&app, "http://evil.example").await;
+    assert!(denied
+        .headers()
+        .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+    cleanup_db(&path);
+
+    // Unset keeps the previous any-origin behaviour.
+    let (app, path, _mock) = setup_app().await;
+    let any = preflight(&app, "http://evil.example").await;
+    assert_eq!(
+        any.headers()
+            .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap(),
+        "*"
+    );
+    cleanup_db(&path);
+}
+
+// --- CLI: tags, --local, non-interactive auth ---
+
+fn parse_cli(args: &[&str]) -> cron_rs::cli::Commands {
+    use clap::Parser;
+    cron_rs::cli::Cli::try_parse_from(args).unwrap().command
+}
+
+#[test]
+fn task_cli_tag_flags_build_api_bodies() {
+    use cron_rs::cli::{Commands, TaskCommands};
+    let Commands::Task {
+        command: TaskCommands::Create(args),
+    } = parse_cli(&[
+        "cron-rs",
+        "task",
+        "create",
+        "t",
+        "--command",
+        "echo",
+        "--schedule",
+        "daily",
+        "--tag",
+        "a",
+        "--tag",
+        "b",
+        "--tags",
+        "c, d",
+    ])
+    else {
+        panic!("expected task create");
+    };
+    assert_eq!(
+        args.to_body()["tags"],
+        serde_json::json!(["a", "b", "c", "d"])
+    );
+
+    let Commands::Task {
+        command: TaskCommands::Edit(args),
+    } = parse_cli(&[
+        "cron-rs",
+        "task",
+        "edit",
+        "t",
+        "--clear-tags",
+        "--no-timeout",
+        "--local",
+    ])
+    else {
+        panic!("expected task edit");
+    };
+    assert!(args.local);
+    let body = args.to_body();
+    assert_eq!(body["tags"], serde_json::json!([]));
+    assert!(body["timeout_secs"].is_null());
+    assert!(body.get("command").is_none());
+
+    use clap::Parser;
+    assert!(cron_rs::cli::Cli::try_parse_from([
+        "cron-rs",
+        "task",
+        "edit",
+        "t",
+        "--clear-tags",
+        "--tag",
+        "x"
+    ])
+    .is_err());
+}
+
+#[tokio::test]
+async fn local_create_and_edit_go_through_api_handlers() {
+    let db_path = temp_db_path();
+    let database = db::Database::new(&db_path).await.unwrap();
+    database.run_migrations().await.unwrap();
+    let mock = MockSystemdManager::new();
+    let state = || {
+        cron_rs::cli::local::state_with(
+            database.clone(),
+            Arc::new(mock.clone()),
+            test_config(&db_path),
+        )
+    };
+
+    let created = cron_rs::cli::local::create_task_with(
+        state(),
+        serde_json::json!({"name": "local-job", "command": "echo hi",
+            "schedule": "daily", "tags": ["b", "a", "a"], "timeout_secs": 30}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created["name"], "local-job");
+    assert_eq!(created["tags"].as_array().unwrap().len(), 2);
+    assert!(mock
+        .get_calls()
+        .iter()
+        .any(|c| c.starts_with("install_task:local-job")));
+
+    // Same validation as the API.
+    mock.invalid_schedules
+        .lock()
+        .unwrap()
+        .insert("bogus".to_string());
+    let err = cron_rs::cli::local::create_task_with(
+        state(),
+        serde_json::json!({"name": "bad", "command": "x", "schedule": "bogus"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("invalid schedule"), "{err}");
+
+    let updated = cron_rs::cli::local::update_task_with(
+        state(),
+        "local-job",
+        serde_json::json!({"tags": [], "timeout_secs": null}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["tags"], serde_json::json!([]));
+    assert!(updated["timeout_secs"].is_null());
+
+    assert!(cron_rs::cli::local::update_task_with(
+        state(),
+        "missing",
+        serde_json::json!({"command": "x"})
+    )
+    .await
+    .is_err());
+    cleanup_db(&db_path);
+}
+
+struct CliEnv {
+    dir: PathBuf,
+    port: u16,
+}
+
+impl CliEnv {
+    fn new(port: u16) -> Self {
+        let dir = std::env::temp_dir().join(format!("cron-rs-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        CliEnv { dir, port }
+    }
+
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_cron-rs"));
+        cmd.args(args)
+            .current_dir(&self.dir)
+            .env("HOME", &self.dir)
+            .env("CRON_RS_CONFIG_DIR", self.dir.join("cfg"))
+            .env("CRON_RS_HOST", "127.0.0.1")
+            .env("CRON_RS_PORT", self.port.to_string())
+            .env("CRON_RS_DB", self.dir.join("cli.db"))
+            .env_remove("CRON_RS_TOKEN")
+            .env_remove("CRON_RS_USERNAME")
+            .env_remove("CRON_RS_PASSWORD")
+            .env_remove("CRON_RS_JWT_SECRET")
+            .stdin(std::process::Stdio::null());
+        cmd
+    }
+
+    fn run_with_stdin(&self, args: &[&str], input: &str) -> std::process::Output {
+        use std::io::Write;
+        let mut child = self
+            .command(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+}
+
+impl Drop for CliEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn file_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_login_token_env_and_no_tty_errors() {
+    let (app, path, _mock) = setup_app().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let env = CliEnv::new(port);
+    let out = tokio::task::spawn_blocking({
+        let env_dir = env.dir.clone();
+        move || {
+            let env = CliEnv { dir: env_dir, port };
+            let r = (
+                // 1. No token, stdin not a TTY: fail fast with guidance.
+                env.command(&[
+                    "task",
+                    "create",
+                    "x",
+                    "--command",
+                    "true",
+                    "--schedule",
+                    "daily",
+                ])
+                .output()
+                .unwrap(),
+                // 2. Login via stdin saves a 0600 token.
+                env.run_with_stdin(
+                    &["login", "--username", "admin", "--password-stdin"],
+                    "testpass123\n",
+                ),
+            );
+            std::mem::forget(env); // the outer CliEnv owns cleanup
+            r
+        }
+    })
+    .await
+    .unwrap();
+
+    let (no_tty, login) = out;
+    assert!(!no_tty.status.success());
+    let stderr = String::from_utf8_lossy(&no_tty.stderr);
+    for needle in ["CRON_RS_TOKEN", "--password-stdin", "--local"] {
+        assert!(stderr.contains(needle), "missing {needle} in: {stderr}");
+    }
+
+    assert!(
+        login.status.success(),
+        "{}",
+        String::from_utf8_lossy(&login.stderr)
+    );
+    let token_file = env.dir.join(".config/cron-rs/token");
+    assert_eq!(file_mode(&token_file), 0o600);
+    let token = std::fs::read_to_string(&token_file).unwrap();
+
+    // 3. CRON_RS_TOKEN works with no token file; tags reach the API.
+    std::fs::remove_file(&token_file).unwrap();
+    let create = tokio::task::spawn_blocking({
+        let env_dir = env.dir.clone();
+        let token = token.clone();
+        move || {
+            let env = CliEnv { dir: env_dir, port };
+            let out = env
+                .command(&[
+                    "task",
+                    "create",
+                    "tagged",
+                    "--command",
+                    "true",
+                    "--schedule",
+                    "daily",
+                    "--tag",
+                    "ops",
+                    "--tags",
+                    "nightly,backup",
+                ])
+                .env("CRON_RS_TOKEN", token)
+                .output()
+                .unwrap();
+            std::mem::forget(env);
+            out
+        }
+    })
+    .await
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&create.stdout);
+    assert!(
+        create.status.success(),
+        "{}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+    assert!(stdout.contains("ops, nightly, backup"), "{stdout}");
+    cleanup_db(&path);
+}
+
+#[test]
+fn init_and_passwd_are_non_interactive_and_private() {
+    use argon2::{PasswordHash, PasswordVerifier};
+    let env = CliEnv::new(1);
+    let cfg = env.dir.join("cfg");
+    let cfg_s = cfg.to_string_lossy().to_string();
+
+    let out = env.run_with_stdin(
+        &["init", "--config-dir", &cfg_s, "--password-stdin"],
+        "pw-one\n",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env_file = cfg.join(".env");
+    assert_eq!(file_mode(&env_file), 0o600);
+    let first = std::fs::read_to_string(&env_file).unwrap();
+
+    // Never silently overwrite.
+    let again = env.run_with_stdin(
+        &["init", "--config-dir", &cfg_s, "--password-stdin"],
+        "pw-two\n",
+    );
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("--force"));
+    assert_eq!(std::fs::read_to_string(&env_file).unwrap(), first);
+
+    // No password and no TTY: refuse rather than block on a prompt.
+    let no_pw = env
+        .command(&["init", "--config-dir", &cfg_s, "--force"])
+        .output()
+        .unwrap();
+    assert!(!no_pw.status.success());
+    assert!(String::from_utf8_lossy(&no_pw.stderr).contains("--password-stdin"));
+
+    // The argv flag still works but warns.
+    let argv = env
+        .command(&[
+            "init",
+            "--config-dir",
+            &cfg_s,
+            "--force",
+            "--password",
+            "pw-argv",
+        ])
+        .output()
+        .unwrap();
+    assert!(argv.status.success());
+    assert!(String::from_utf8_lossy(&argv.stderr).contains("warning: --password"));
+
+    let out = env.run_with_stdin(&["passwd", "--password-stdin"], "pw-new\n");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(file_mode(&env_file), 0o600);
+    let vars: std::collections::HashMap<String, String> = dotenvy::from_path_iter(&env_file)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let hash = PasswordHash::new(&vars["CRON_RS_PASSWORD"]).unwrap();
+    assert!(argon2::Argon2::default()
+        .verify_password(b"pw-new", &hash)
+        .is_ok());
+    assert_eq!(vars["CRON_RS_USERNAME"], "admin");
 }

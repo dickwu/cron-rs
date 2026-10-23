@@ -9,13 +9,15 @@ pub struct Config {
     pub port: u16,
     pub db_path: PathBuf,
     pub token_expiry: String,
-    #[allow(dead_code)]
     pub config_dir: PathBuf,
     /// Optional IANA zone (e.g. `America/Vancouver`) appended to every
     /// generated systemd `OnCalendar=` expression so timers fire in the
     /// user's zone instead of the host system zone. Empty = honor system zone.
-    #[allow(dead_code)]
     pub timezone: String,
+    /// `CRON_RS_CORS_ORIGIN`: comma-separated origins allowed to call the API
+    /// from a browser. Empty = any origin (the API uses bearer tokens, never
+    /// cookies); `none` = same-origin only.
+    pub cors_origin: Vec<String>,
 }
 
 impl Config {
@@ -89,7 +91,38 @@ impl Config {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
+            cors_origin: Self::parse_cors_origin(
+                &std::env::var("CRON_RS_CORS_ORIGIN").unwrap_or_default(),
+            ),
         })
+    }
+
+    pub fn parse_cors_origin(value: &str) -> Vec<String> {
+        value
+            .split(',')
+            .map(|o| o.trim().trim_end_matches('/').to_string())
+            .filter(|o| !o.is_empty())
+            .collect()
+    }
+
+    /// Daemon start-up checks: refuse to serve with no JWT secret (every
+    /// token would be forgeable) or no password hash.
+    pub fn validate_for_daemon(&self) -> anyhow::Result<()> {
+        if self.jwt_secret.trim().is_empty() {
+            anyhow::bail!(
+                "CRON_RS_JWT_SECRET is empty; run `cron-rs init` or set a long random secret in {}",
+                self.config_dir.join(".env").display()
+            );
+        }
+        if self.jwt_secret.len() < 32 {
+            tracing::warn!("CRON_RS_JWT_SECRET is shorter than 32 bytes; consider a longer secret");
+        }
+        if self.password_hash.trim().is_empty() {
+            tracing::warn!(
+                "CRON_RS_PASSWORD is empty; logins will be refused until `cron-rs passwd` sets one"
+            );
+        }
+        Ok(())
     }
 }
 

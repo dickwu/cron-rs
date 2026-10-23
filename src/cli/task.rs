@@ -1,106 +1,8 @@
-use std::io::{self, Write};
-use std::path::PathBuf;
-
-use crate::cli::TaskCommands;
+use crate::cli::client::{api_client, ensure_token, error_message, read_token};
+use crate::cli::{TaskCommands, TaskCreateArgs, TaskEditArgs};
 use crate::config::Config;
 use crate::db;
 use crate::models::Task;
-
-/// Build base URL and a reqwest client.
-fn api_client(config: &Config) -> (String, reqwest::Client) {
-    let base_url = format!("http://{}:{}", config.host, config.port);
-    let client = reqwest::Client::new();
-    (base_url, client)
-}
-
-/// Path to the token file.
-fn token_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| String::from("/root"));
-    PathBuf::from(home)
-        .join(".config")
-        .join("cron-rs")
-        .join("token")
-}
-
-/// Read the saved token, or None if not available.
-fn read_token() -> Option<String> {
-    std::fs::read_to_string(token_path())
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Save a token to disk.
-fn save_token(token: &str) -> anyhow::Result<()> {
-    let path = token_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, token)?;
-    Ok(())
-}
-
-/// Ensure we have a valid token. If not, prompt for login.
-async fn ensure_token(base_url: &str, client: &reqwest::Client) -> anyhow::Result<String> {
-    if let Some(token) = read_token() {
-        // Try a quick health check with the token to see if it's valid
-        let resp = client
-            .get(format!("{}/api/v1/tasks", base_url))
-            .header("Authorization", format!("Bearer {}", token))
-            .send()
-            .await;
-        match resp {
-            Ok(r) if r.status() != reqwest::StatusCode::UNAUTHORIZED => {
-                return Ok(token);
-            }
-            _ => {
-                // Token invalid or expired, re-login
-            }
-        }
-    }
-
-    // Prompt for credentials
-    print!("Username: ");
-    io::stdout().flush()?;
-    let mut username = String::new();
-    io::stdin().read_line(&mut username)?;
-    let username = username.trim().to_string();
-
-    print!("Password: ");
-    io::stdout().flush()?;
-    let mut password = String::new();
-    io::stdin().read_line(&mut password)?;
-    let password = password.trim().to_string();
-
-    let resp = client
-        .post(format!("{}/api/v1/auth/login", base_url))
-        .json(&serde_json::json!({
-            "username": username,
-            "password": password,
-        }))
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let body: serde_json::Value = resp.json().await.unwrap_or_default();
-        anyhow::bail!(
-            "Login failed: {}",
-            body.get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("unknown error")
-        );
-    }
-
-    let body: serde_json::Value = resp.json().await?;
-    let token = body
-        .get("token")
-        .and_then(|t| t.as_str())
-        .ok_or_else(|| anyhow::anyhow!("No token in login response"))?
-        .to_string();
-
-    save_token(&token)?;
-    Ok(token)
-}
 
 /// Resolve a name_or_id to a task id. If it parses as UUID, use directly;
 /// otherwise look up by name via the API. Falls back to DB if API is down.
@@ -207,6 +109,19 @@ fn print_task_detail(task: &serde_json::Value) {
             .and_then(|v| v.as_str())
             .unwrap_or("-")
     );
+    let tags: Vec<&str> = task
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
+        .unwrap_or_default();
+    println!(
+        "  Tags:               {}",
+        if tags.is_empty() {
+            "-".to_string()
+        } else {
+            tags.join(", ")
+        }
+    );
     println!(
         "  Enabled:            {}",
         task.get("enabled")
@@ -272,6 +187,7 @@ fn task_to_json(task: &Task) -> serde_json::Value {
         "command": task.command,
         "schedule": task.schedule,
         "description": task.description,
+        "tags": task.tags,
         "enabled": task.enabled,
         "max_retries": task.max_retries,
         "retry_delay_secs": task.retry_delay_secs,
@@ -290,65 +206,9 @@ pub async fn handle_task_command(cmd: TaskCommands) -> anyhow::Result<()> {
 
     match cmd {
         TaskCommands::List => task_list(&config).await,
-        TaskCommands::Create {
-            name,
-            command,
-            schedule,
-            description,
-            max_retries,
-            retry_delay_secs,
-            timeout_secs,
-            concurrency_policy,
-            lock_key,
-            sandbox_profile,
-        } => {
-            task_create(
-                &config,
-                &name,
-                &command,
-                &schedule,
-                description.as_deref(),
-                max_retries,
-                retry_delay_secs,
-                timeout_secs,
-                concurrency_policy.as_deref(),
-                lock_key.as_deref(),
-                sandbox_profile.as_deref(),
-            )
-            .await
-        }
+        TaskCommands::Create(args) => task_create(&config, &args).await,
         TaskCommands::Show { name_or_id } => task_show(&config, &name_or_id).await,
-        TaskCommands::Edit {
-            name_or_id,
-            command,
-            schedule,
-            description,
-            max_retries,
-            retry_delay_secs,
-            timeout_secs,
-            concurrency_policy,
-            lock_key,
-            no_lock_key,
-            sandbox_profile,
-            no_sandbox_profile,
-        } => {
-            task_edit(
-                &config,
-                &name_or_id,
-                command.as_deref(),
-                schedule.as_deref(),
-                description.as_deref(),
-                max_retries,
-                retry_delay_secs,
-                timeout_secs,
-                concurrency_policy.as_deref(),
-                lock_key.as_deref(),
-                no_lock_key,
-                sandbox_profile.as_deref(),
-                no_sandbox_profile,
-            )
-            .await
-        }
+        TaskCommands::Edit(args) => task_edit(&config, &args).await,
         TaskCommands::Delete { name_or_id } => task_delete(&config, &name_or_id).await,
         TaskCommands::Enable { name_or_id } => task_enable(&config, &name_or_id).await,
         TaskCommands::Disable { name_or_id } => task_disable(&config, &name_or_id).await,
@@ -409,73 +269,27 @@ async fn task_list(config: &Config) -> anyhow::Result<()> {
     }
 }
 
-/// POST /tasks — create a new task.
-#[allow(clippy::too_many_arguments)]
-async fn task_create(
-    config: &Config,
-    name: &str,
-    command: &str,
-    schedule: &str,
-    description: Option<&str>,
-    max_retries: Option<i32>,
-    retry_delay_secs: Option<i32>,
-    timeout_secs: Option<i32>,
-    concurrency_policy: Option<&str>,
-    lock_key: Option<&str>,
-    sandbox_profile: Option<&str>,
-) -> anyhow::Result<()> {
-    let (base_url, client) = api_client(config);
-    let token = ensure_token(&base_url, &client).await?;
-
-    let mut body = serde_json::json!({
-        "name": name,
-        "command": command,
-        "schedule": schedule,
-    });
-
-    if let Some(desc) = description {
-        body["description"] = serde_json::json!(desc);
-    }
-    if let Some(mr) = max_retries {
-        body["max_retries"] = serde_json::json!(mr);
-    }
-    if let Some(rd) = retry_delay_secs {
-        body["retry_delay_secs"] = serde_json::json!(rd);
-    }
-    if let Some(ts) = timeout_secs {
-        body["timeout_secs"] = serde_json::json!(ts);
-    }
-    if let Some(cp) = concurrency_policy {
-        body["concurrency_policy"] = serde_json::json!(cp);
-    }
-    if let Some(key) = lock_key {
-        body["lock_key"] = serde_json::json!(key);
-    }
-    if let Some(profile) = sandbox_profile {
-        body["sandbox_profile"] = serde_json::json!(profile);
-    }
-
-    let resp = client
-        .post(format!("{}/api/v1/tasks", base_url))
-        .header("Authorization", format!("Bearer {}", token))
-        .json(&body)
-        .send()
-        .await?;
-
-    if resp.status().is_success() {
-        let task: serde_json::Value = resp.json().await?;
-        println!("Task created successfully.");
-        print_task_detail(&task);
+/// POST /tasks — create a new task (or write it directly with `--local`).
+async fn task_create(config: &Config, args: &TaskCreateArgs) -> anyhow::Result<()> {
+    let body = args.to_body();
+    let task = if args.local {
+        crate::cli::local::create_task(config, body).await?
     } else {
-        let body: serde_json::Value = resp.json().await.unwrap_or_default();
-        anyhow::bail!(
-            "Failed to create task: {}",
-            body.get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("unknown error")
-        );
-    }
-
+        let (base_url, client) = api_client(config);
+        let token = ensure_token(&base_url, &client).await?;
+        let resp = client
+            .post(format!("{}/api/v1/tasks", base_url))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to create task: {}", error_message(resp).await);
+        }
+        resp.json().await?
+    };
+    println!("Task created successfully.");
+    print_task_detail(&task);
     Ok(())
 }
 
@@ -551,81 +365,33 @@ async fn task_show(config: &Config, name_or_id: &str) -> anyhow::Result<()> {
     }
 }
 
-/// PUT /tasks/:id — edit a task.
-#[allow(clippy::too_many_arguments)]
-async fn task_edit(
-    config: &Config,
-    name_or_id: &str,
-    command: Option<&str>,
-    schedule: Option<&str>,
-    description: Option<&str>,
-    max_retries: Option<i32>,
-    retry_delay_secs: Option<i32>,
-    timeout_secs: Option<i32>,
-    concurrency_policy: Option<&str>,
-    lock_key: Option<&str>,
-    no_lock_key: bool,
-    sandbox_profile: Option<&str>,
-    no_sandbox_profile: bool,
-) -> anyhow::Result<()> {
-    let (base_url, client) = api_client(config);
-    let token = ensure_token(&base_url, &client).await?;
-    let task_id = resolve_task_id(&base_url, &client, &token, name_or_id, config).await?;
-
-    let mut body = serde_json::Map::new();
-    if let Some(cmd) = command {
-        body.insert("command".to_string(), serde_json::json!(cmd));
-    }
-    if let Some(sched) = schedule {
-        body.insert("schedule".to_string(), serde_json::json!(sched));
-    }
-    if let Some(desc) = description {
-        body.insert("description".to_string(), serde_json::json!(desc));
-    }
-    if let Some(mr) = max_retries {
-        body.insert("max_retries".to_string(), serde_json::json!(mr));
-    }
-    if let Some(rd) = retry_delay_secs {
-        body.insert("retry_delay_secs".to_string(), serde_json::json!(rd));
-    }
-    if let Some(ts) = timeout_secs {
-        body.insert("timeout_secs".to_string(), serde_json::json!(ts));
-    }
-    if let Some(cp) = concurrency_policy {
-        body.insert("concurrency_policy".to_string(), serde_json::json!(cp));
-    }
-    if no_lock_key {
-        body.insert("lock_key".to_string(), serde_json::Value::Null);
-    } else if let Some(key) = lock_key {
-        body.insert("lock_key".to_string(), serde_json::json!(key));
-    }
-    if no_sandbox_profile {
-        body.insert("sandbox_profile".to_string(), serde_json::Value::Null);
-    } else if let Some(profile) = sandbox_profile {
-        body.insert("sandbox_profile".to_string(), serde_json::json!(profile));
-    }
-
-    let resp = client
-        .put(format!("{}/api/v1/tasks/{}", base_url, task_id))
-        .header("Authorization", format!("Bearer {}", token))
-        .json(&serde_json::Value::Object(body))
-        .send()
-        .await?;
-
-    if resp.status().is_success() {
-        let task: serde_json::Value = resp.json().await?;
-        println!("Task updated successfully.");
-        print_task_detail(&task);
-    } else {
-        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+/// PUT /tasks/:id — edit a task (or write it directly with `--local`).
+async fn task_edit(config: &Config, args: &TaskEditArgs) -> anyhow::Result<()> {
+    let body = args.to_body();
+    if body.as_object().is_some_and(|b| b.is_empty()) {
         anyhow::bail!(
-            "Failed to update task: {}",
-            body.get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("unknown error")
+            "nothing to change; pass at least one field flag (see `cron-rs task edit --help`)"
         );
     }
-
+    let task = if args.local {
+        crate::cli::local::update_task(config, &args.name_or_id, body).await?
+    } else {
+        let (base_url, client) = api_client(config);
+        let token = ensure_token(&base_url, &client).await?;
+        let task_id = resolve_task_id(&base_url, &client, &token, &args.name_or_id, config).await?;
+        let resp = client
+            .put(format!("{}/api/v1/tasks/{}", base_url, task_id))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to update task: {}", error_message(resp).await);
+        }
+        resp.json().await?
+    };
+    println!("Task updated successfully.");
+    print_task_detail(&task);
     Ok(())
 }
 

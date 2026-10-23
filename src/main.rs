@@ -29,6 +29,8 @@ async fn main() -> anyhow::Result<()> {
                 config.port = port;
             }
 
+            config.validate_for_daemon()?;
+
             // Create database and run migrations
             let database = db::Database::new(&config.db_path).await?;
             database.run_migrations().await?;
@@ -73,11 +75,17 @@ async fn main() -> anyhow::Result<()> {
             let addr = format!("{}:{}", config.host, config.port);
             info!("Starting cron-rs daemon on {}", addr);
             let listener = tokio::net::TcpListener::bind(&addr).await?;
-            axum::serve(listener, app).await?;
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await?;
         }
         Commands::Init {
             username,
             password,
+            password_stdin,
+            force,
             host,
             port,
             config_dir,
@@ -86,12 +94,26 @@ async fn main() -> anyhow::Result<()> {
             cli::init::run_init(cli::init::InitOptions {
                 username,
                 password,
+                password_stdin,
+                force,
                 host,
                 port,
                 config_dir,
                 db_path,
             })
             .await?;
+        }
+        Commands::Login {
+            username,
+            password_stdin,
+        } => {
+            cli::client::run_login(username, password_stdin).await?;
+        }
+        Commands::Passwd {
+            password_stdin,
+            rotate_secret,
+        } => {
+            cli::init::run_passwd(password_stdin, rotate_secret)?;
         }
         Commands::Import {
             source,

@@ -23,6 +23,14 @@ pub async fn require_auth(request: Request, next: Next) -> Response {
         .get::<JwtSecret>()
         .map(|s| s.0.clone())
         .unwrap_or_default();
+    // An empty HMAC key makes every token trivially forgeable.
+    if jwt_secret.is_empty() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error": "Server misconfigured: CRON_RS_JWT_SECRET is empty"})),
+        )
+            .into_response();
+    }
 
     let auth_header = request
         .headers()

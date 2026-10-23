@@ -88,6 +88,13 @@ impl Database {
         let path_str = path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("Invalid database path"))?;
+        // Run output and commands can hold secrets: keep the DB (and the
+        // -wal/-shm files SQLite creates with the same mode) owner-only.
+        if path_str != ":memory:" {
+            if let Err(e) = crate::fsutil::ensure_private_file(path) {
+                tracing::warn!("could not restrict {} to 0600: {}", path.display(), e);
+            }
+        }
         let db = libsql::Builder::new_local(path_str).build().await?;
         Ok(Database {
             inner: Arc::new(DatabaseInner { db }),
