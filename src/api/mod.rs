@@ -3,6 +3,7 @@ pub mod dashboard;
 pub mod events;
 pub mod hooks;
 pub mod middleware;
+pub mod patch;
 pub mod runs;
 pub mod settings;
 pub mod static_files;
@@ -17,7 +18,8 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use tokio::sync::RwLock;
-use tower_http::cors::CorsLayer;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::error;
 
@@ -40,10 +42,13 @@ pub struct AppState {
 /// Build the Axum router with all routes.
 pub fn router(state: AppState) -> Router {
     let jwt_secret = state.config.jwt_secret.clone();
+    let cors = cors_layer(&state.config.cors_origin);
+    let login_limiter = Arc::new(auth::LoginLimiter::default());
 
     // Public routes (no auth required)
     let public_routes = Router::new()
         .route("/api/v1/auth/login", post(auth::login))
+        .layer(axum::Extension(login_limiter))
         .route("/api/v1/health", get(health));
 
     // Protected routes (auth required)
@@ -58,6 +63,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks/{id}/enable", post(tasks::enable_task))
         .route("/api/v1/tasks/{id}/disable", post(tasks::disable_task))
         .route("/api/v1/tasks/{id}/trigger", post(tasks::trigger_task))
+        .route("/api/v1/schedule/preview", get(tasks::preview_schedule))
         // Hooks
         .route("/api/v1/hooks", get(hooks::list_all_hooks))
         .route("/api/v1/hooks/global", get(hooks::list_global_hooks))
@@ -70,6 +76,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/runs", get(runs::list_runs))
         .route("/api/v1/runs/{id}", get(runs::get_run))
         .route("/api/v1/runs/{id}/hooks", get(runs::list_hook_runs))
+        .route("/api/v1/runs/{id}/log", get(runs::get_run_log))
+        .route(
+            "/api/v1/runs/{id}/log/download",
+            get(runs::download_run_log),
+        )
         .route("/api/v1/tasks/{id}/runs", get(runs::list_task_runs))
         // Dashboard
         .route("/api/v1/dashboard/summary", get(dashboard::summary))
@@ -94,9 +105,37 @@ pub fn router(state: AppState) -> Router {
         .merge(protected_routes)
         .fallback(static_files::static_handler)
         .layer(axum::Extension(JwtSecret(jwt_secret)))
+        // gzip/br for JSON and static assets. The default predicate skips
+        // tiny bodies, images and `text/event-stream`, so SSE keeps flushing
+        // event-by-event.
+        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state)
+}
+
+/// CORS from `CRON_RS_CORS_ORIGIN`: unset → any origin (bearer tokens, no
+/// cookies, so this is not a CSRF vector); `none` → no CORS headers
+/// (same-origin only); otherwise the listed origins.
+fn cors_layer(origins: &[String]) -> CorsLayer {
+    let base = CorsLayer::new().allow_methods(Any).allow_headers(Any);
+    if origins.is_empty() || origins.iter().any(|o| o == "*") {
+        return base.allow_origin(Any);
+    }
+    if origins.iter().any(|o| o.eq_ignore_ascii_case("none")) {
+        return CorsLayer::new();
+    }
+    let values: Vec<axum::http::HeaderValue> = origins
+        .iter()
+        .filter_map(|o| match o.parse() {
+            Ok(v) => Some(v),
+            Err(_) => {
+                tracing::warn!("ignoring invalid CRON_RS_CORS_ORIGIN entry '{}'", o);
+                None
+            }
+        })
+        .collect();
+    base.allow_origin(AllowOrigin::list(values))
 }
 
 /// GET /api/v1/health — unauthenticated health check
@@ -107,7 +146,14 @@ async fn health() -> impl IntoResponse {
 /// GET /api/v1/status — authenticated status overview
 async fn status(State(state): State<AppState>) -> impl IntoResponse {
     match dashboard::summary_data(&state).await {
-        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Ok(summary) => {
+            let mut body = serde_json::to_value(summary).unwrap_or_else(|_| json!({}));
+            let (timezone, source) = effective_timezone(&state.config.timezone);
+            body["timezone"] = json!(timezone);
+            body["timezone_source"] = json!(source);
+            body["version"] = json!(env!("CARGO_PKG_VERSION"));
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Err(e) => {
             error!("Failed to load status: {}", e);
             (
@@ -117,4 +163,31 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
                 .into_response()
         }
     }
+}
+
+/// The zone schedules are evaluated in: `CRON_RS_TIMEZONE` when set (it is
+/// appended to every OnCalendar expression), otherwise the host's zone.
+fn effective_timezone(configured: &str) -> (String, &'static str) {
+    if !configured.trim().is_empty() {
+        return (configured.trim().to_string(), "CRON_RS_TIMEZONE");
+    }
+    if let Ok(tz) = std::env::var("TZ") {
+        let tz = tz.trim_start_matches(':').trim();
+        if !tz.is_empty() {
+            return (tz.to_string(), "host");
+        }
+    }
+    if let Ok(target) = std::fs::read_link("/etc/localtime") {
+        let target = target.to_string_lossy();
+        if let Some((_, zone)) = target.split_once("zoneinfo/") {
+            return (zone.to_string(), "host");
+        }
+    }
+    if let Ok(zone) = std::fs::read_to_string("/etc/timezone") {
+        let zone = zone.trim();
+        if !zone.is_empty() {
+            return (zone.to_string(), "host");
+        }
+    }
+    ("UTC".to_string(), "host")
 }

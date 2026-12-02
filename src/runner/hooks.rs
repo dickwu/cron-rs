@@ -8,10 +8,12 @@ use super::executor;
 /// Execute all hooks of the given type for a job run, in order.
 /// Each hook runs regardless of whether previous hooks failed.
 /// Returns a list of HookRun records for what was executed.
+/// `env` (see [`super::HookContext::env`]) is passed to every hook command.
 pub async fn execute_hooks(
     hooks: &[Hook],
     job_run_id: &str,
     db_path: &str,
+    env: &[(String, String)],
 ) -> anyhow::Result<Vec<HookRun>> {
     if hooks.is_empty() {
         return Ok(Vec::new());
@@ -30,7 +32,7 @@ pub async fn execute_hooks(
             hook.command
         );
 
-        // Create a hook_run record with initial status
+        // Record the hook as running while it executes
         let hook_run = HookRun {
             id: String::new(),
             job_run_id: job_run_id.to_string(),
@@ -40,7 +42,7 @@ pub async fn execute_hooks(
             stderr: String::new(),
             started_at: String::new(),
             finished_at: None,
-            status: HookRunStatus::Success, // Placeholder; will be updated
+            status: HookRunStatus::Running,
         };
 
         let created_run = match db::runs::create_hook_run(&conn, &hook_run).await {
@@ -53,7 +55,8 @@ pub async fn execute_hooks(
 
         // Execute the hook command. Hooks are short-lived and surfaced in a
         // table rather than the live terminal, so no progress streaming.
-        let result = executor::execute_command(&hook.command, hook.timeout_secs, None).await;
+        let result =
+            executor::execute_command_with_env(&hook.command, hook.timeout_secs, env, None).await;
 
         let (status, exit_code, stdout, stderr) = match result {
             Ok(cmd_result) => {

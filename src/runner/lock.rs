@@ -21,14 +21,20 @@ impl Drop for LockGuard {
 /// Ensure the lock directory exists.
 fn ensure_lock_dir(lock_dir: &Path) -> anyhow::Result<()> {
     if !lock_dir.exists() {
-        std::fs::create_dir_all(lock_dir)?;
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(lock_dir)?;
     }
     Ok(())
 }
 
-/// Build the lock file path for a task.
+/// Build the lock file path for a task. The `task-` prefix keeps per-task
+/// concurrency locks apart from shared `lock_key` flock files living in the
+/// same directory.
 fn lock_path(lock_dir: &Path, task_id: &str) -> PathBuf {
-    lock_dir.join(format!("{}.lock", task_id))
+    lock_dir.join(format!("task-{}.lock", task_id))
 }
 
 /// Open or create the lock file and return its raw fd.
@@ -40,7 +46,13 @@ fn open_lock_file(path: &Path) -> anyhow::Result<RawFd> {
             .ok_or_else(|| anyhow::anyhow!("Invalid lock path"))?,
     )?;
 
-    let fd = unsafe { libc::open(path_cstr.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o644) };
+    let fd = unsafe {
+        libc::open(
+            path_cstr.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
 
     if fd < 0 {
         return Err(anyhow::anyhow!(
@@ -99,18 +111,4 @@ pub fn try_acquire_lock(lock_dir: &Path, task_id: &str) -> anyhow::Result<Option
     }
 
     Ok(Some(LockGuard { _path: path, fd }))
-}
-
-/// Check if a lock is currently held by another process.
-/// Returns true if the lock is held (i.e., a non-blocking acquire would fail).
-#[allow(dead_code)]
-pub fn is_lock_held(lock_dir: &Path, task_id: &str) -> bool {
-    match try_acquire_lock(lock_dir, task_id) {
-        Ok(Some(_guard)) => {
-            // We acquired it, so it wasn't held. The guard drops and releases.
-            false
-        }
-        Ok(None) => true,
-        Err(_) => false,
-    }
 }

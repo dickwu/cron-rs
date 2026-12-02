@@ -68,7 +68,50 @@ async fn install_service(host: Option<String>, port: Option<u16>, start: bool) -
         println!("Installed {}", unit_gen::daemon_service_filename());
     }
 
+    print_linger_hint();
+
     Ok(())
+}
+
+/// Whether systemd keeps this user's manager (and therefore the daemon and
+/// every task timer) running without an open login session.
+/// `None` when `loginctl` is unavailable.
+pub fn linger_enabled() -> Option<bool> {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()?;
+    let output = std::process::Command::new("loginctl")
+        .args(["show-user", &user, "--property=Linger", "--value"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        // No session/user record yet usually means linger is off.
+        return Some(false);
+    }
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Explain `loginctl enable-linger` when it is not active: without it the
+/// user manager stops at logout and no task timers fire.
+pub fn print_linger_hint() {
+    match linger_enabled() {
+        Some(true) => println!("Lingering is enabled; cron-rs keeps running after logout."),
+        Some(false) => {
+            println!();
+            println!("NOTE: lingering is disabled for this user. systemd stops user services");
+            println!("and timers when you log out, so tasks would not run. Enable it with:");
+            println!("    sudo loginctl enable-linger $USER");
+        }
+        None => {
+            println!();
+            println!("NOTE: could not query loginctl. If tasks must run while you are logged");
+            println!("out, enable lingering: sudo loginctl enable-linger $USER");
+        }
+    }
 }
 
 async fn uninstall_service() -> Result<()> {

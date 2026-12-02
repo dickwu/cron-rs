@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
+use crate::cli::service;
 use crate::config::Config;
 use crate::db;
 use crate::sweeper;
-use crate::systemd::{unit_gen, Systemctl};
+use crate::systemd::{ctl as systemctl, unit_gen, Systemctl};
 
 /// Run diagnostics on the cron-rs installation.
 /// Checks: orphaned runs, unit file presence, binary path consistency.
@@ -48,6 +49,7 @@ pub async fn run_doctor() -> anyhow::Result<()> {
     let current_binary = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "cron-rs".to_string());
+    let db_path_str = config.db_path.to_string_lossy().to_string();
 
     for task in &tasks {
         let timer_path = unit_dir.join(unit_gen::timer_filename(&task.name));
@@ -80,7 +82,11 @@ pub async fn run_doctor() -> anyhow::Result<()> {
                     binary_mismatches += 1;
                 }
                 if let Some(lock_key) = &task.lock_key {
-                    let lock_path = unit_gen::lock_path(lock_key).display().to_string();
+                    let lock_path = unit_gen::quote_exec_arg(
+                        &unit_gen::lock_path(lock_key, &db_path_str)
+                            .display()
+                            .to_string(),
+                    );
                     if !content.contains("/usr/bin/flock") || !content.contains(&lock_path) {
                         println!(
                             "  WARNING: Lock key '{}' is set for task '{}' but its service is not flock-wrapped",
@@ -91,8 +97,12 @@ pub async fn run_doctor() -> anyhow::Result<()> {
                 }
                 if let Some(profile) = &task.sandbox_profile {
                     if profile == unit_gen::STAFF_API_HYPERF_SANDBOX {
+                        let working_dir = format!(
+                            "WorkingDirectory={}",
+                            unit_gen::sanitize_unit_text(&unit_gen::staff_api_dir())
+                        );
                         for expected in [
-                            "WorkingDirectory=/server/staff-api",
+                            working_dir.as_str(),
                             "NoNewPrivileges=true",
                             "ProtectSystem=strict",
                             "ReadWritePaths=",
@@ -137,6 +147,14 @@ pub async fn run_doctor() -> anyhow::Result<()> {
         println!("  All {} task(s) have valid unit files.", tasks.len());
     }
 
+    let orphaned_units = systemctl::find_orphaned_units(&unit_dir, &tasks);
+    for name in &orphaned_units {
+        println!(
+            "  WARNING: Orphaned unit {} does not belong to any task",
+            unit_dir.join(name).display()
+        );
+    }
+
     if tasks
         .iter()
         .any(|task| task.lock_key.as_deref() == Some("staff-api-boot"))
@@ -148,7 +166,9 @@ pub async fn run_doctor() -> anyhow::Result<()> {
         match staff_api_unit {
             Ok(output) if output.status.success() => {
                 let content = String::from_utf8_lossy(&output.stdout);
-                let lock_path = unit_gen::lock_path("staff-api-boot").display().to_string();
+                let lock_path = unit_gen::lock_path("staff-api-boot", &db_path_str)
+                    .display()
+                    .to_string();
                 if !content.contains("ExecStartPre=/usr/bin/flock") || !content.contains(&lock_path)
                 {
                     println!(
@@ -182,9 +202,35 @@ pub async fn run_doctor() -> anyhow::Result<()> {
         }
     }
 
-    // 5. Summary
+    // 5. Lingering: without it the user manager (and all task timers) stops
+    // at logout.
+    println!();
+    println!("Checking user lingering...");
+    let linger_off = match service::linger_enabled() {
+        Some(true) => {
+            println!("  Linger: enabled");
+            false
+        }
+        Some(false) => {
+            println!("  WARNING: Linger is disabled; timers stop when you log out.");
+            println!("           Fix: sudo loginctl enable-linger $USER");
+            true
+        }
+        None => {
+            println!("  WARNING: Could not query loginctl for linger state");
+            false
+        }
+    };
+
+    // 6. Summary
     println!();
     let mut issues = 0;
+    if !orphaned_units.is_empty() {
+        issues += 1;
+    }
+    if linger_off {
+        issues += 1;
+    }
     if orphaned_count > 0 {
         issues += 1;
     }
@@ -211,34 +257,37 @@ pub async fn run_doctor() -> anyhow::Result<()> {
 }
 
 /// Regenerate all systemd unit files from the current DB state.
-pub async fn run_regenerate(rewrite_all: bool) -> anyhow::Result<()> {
+/// Also removes generated units that no longer belong to any task.
+pub async fn run_regenerate() -> anyhow::Result<()> {
     let config = Config::load()?;
 
     println!("=== cron-rs regenerate ===");
     println!();
-    if rewrite_all {
-        println!("Rewrite all requested; cron-rs regenerate always rewrites every unit.");
-        println!();
-    }
 
     // Open DB directly
     let database = db::Database::new(&config.db_path).await?;
     let conn = database.connect().await?;
 
     let tasks = db::tasks::list(&conn).await?;
+
+    let systemctl = Systemctl::new(&config)?;
+    let unit_dir = systemctl.unit_dir.clone();
+
+    // Remove units left behind by renames/deletes before writing new ones.
+    match systemctl.remove_orphaned_units(&tasks).await {
+        Ok(removed) if removed.is_empty() => {}
+        Ok(removed) => {
+            for name in removed {
+                println!("  Removed orphaned unit: {}", unit_dir.join(name).display());
+            }
+        }
+        Err(e) => eprintln!("  WARNING: failed to remove orphaned units: {e:#}"),
+    }
+
     if tasks.is_empty() {
         println!("No tasks found in database.");
         return Ok(());
     }
-
-    let home = std::env::var("HOME").unwrap_or_else(|_| String::from("/root"));
-    let unit_dir = PathBuf::from(&home)
-        .join(".config")
-        .join("systemd")
-        .join("user");
-
-    // Ensure the unit directory exists
-    std::fs::create_dir_all(&unit_dir)?;
 
     let current_binary = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
@@ -251,7 +300,7 @@ pub async fn run_regenerate(rewrite_all: bool) -> anyhow::Result<()> {
         .iter()
         .any(|task| task.lock_key.is_some() || task.sandbox_profile.is_some())
     {
-        unit_gen::ensure_lock_dir()?;
+        unit_gen::ensure_lock_dir(&db_path_str)?;
     }
 
     // Spread every-minute tasks across distinct seconds so they never fire
@@ -296,6 +345,37 @@ pub async fn run_regenerate(rewrite_all: bool) -> anyhow::Result<()> {
         Err(e) => {
             eprintln!("  WARNING: Could not run systemctl: {}", e);
         }
+    }
+
+    // Make systemd's enablement match the database. This matters after an
+    // upgrade: tasks whose names were not unit-safe get a new unit name
+    // (the old one was removed above as an orphan), and the new timer must
+    // be enabled and started or the task would silently stop firing.
+    println!("Syncing timer enablement with the database...");
+    let mut sync_failures = 0;
+    for task in &tasks {
+        let timer = unit_gen::timer_filename(&task.name);
+        let action = if task.enabled { "enable" } else { "disable" };
+        match std::process::Command::new("systemctl")
+            .args(["--user", action, "--now", &timer])
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                sync_failures += 1;
+                eprintln!(
+                    "  WARNING: {action} --now {timer} failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+            }
+            Err(e) => {
+                sync_failures += 1;
+                eprintln!("  WARNING: Could not run systemctl: {}", e);
+            }
+        }
+    }
+    if sync_failures == 0 {
+        println!("  {} timer(s) synced: OK", tasks.len());
     }
 
     // daemon-reload alone does not make an active timer recompute its next

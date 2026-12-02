@@ -73,7 +73,7 @@ async fn t5_command_succeeds_status_success() {
     assert_eq!(exit_code, 0, "Successful command should return exit code 0");
 
     // Verify the run record in DB
-    let runs = db::runs::list_job_runs(&conn, Some(&created.id), None, None, None, None)
+    let runs = db::runs::list_job_run_summaries(&conn, Some(&created.id), None, None, None, None)
         .await
         .unwrap();
     assert_eq!(runs.len(), 1);
@@ -98,7 +98,7 @@ async fn t6_command_fails_status_failed() {
         .unwrap();
     assert_eq!(exit_code, 1, "Failed command should return exit code 1");
 
-    let runs = db::runs::list_job_runs(&conn, Some(&created.id), None, None, None, None)
+    let runs = db::runs::list_job_run_summaries(&conn, Some(&created.id), None, None, None, None)
         .await
         .unwrap();
     assert_eq!(runs.len(), 1);
@@ -156,7 +156,7 @@ async fn t8_retry_succeeds_on_second_attempt() {
     assert_eq!(exit_code, 0, "Should succeed on retry");
 
     // Verify the run ended as success after retrying
-    let runs = db::runs::list_job_runs(&conn, Some(&created.id), None, None, None, None)
+    let runs = db::runs::list_job_run_summaries(&conn, Some(&created.id), None, None, None, None)
         .await
         .unwrap();
     assert_eq!(runs.len(), 1);
@@ -193,7 +193,7 @@ async fn global_success_hooks_execute_for_task_runs() {
         .unwrap();
     assert_eq!(exit_code, 0);
 
-    let runs = db::runs::list_job_runs(&conn, Some(&created.id), None, None, None, None)
+    let runs = db::runs::list_job_run_summaries(&conn, Some(&created.id), None, None, None, None)
         .await
         .unwrap();
     assert_eq!(runs.len(), 1);
@@ -282,96 +282,89 @@ async fn test_executor_failing_command() {
     assert!(!result.timed_out);
 }
 
-// Executor streams partial output via the progress channel while the command
-// is still running, not only once it finishes.
+// Executor streams output chunks while the command is still running, not
+// only once it finishes; with a sender nothing is buffered in the result.
 #[tokio::test]
-async fn test_executor_streams_progress() {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<executor::ProgressSnapshot>(16);
+async fn test_executor_streams_chunks() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<executor::OutputEvent>(16);
 
-    // START is printed immediately; END only after a 2s sleep. The ~1s tailer
-    // tick must flush a snapshot containing START (but not yet END) mid-run.
     let handle = tokio::spawn(async move {
-        executor::execute_command("echo START; sleep 2; echo END", None, Some(tx)).await
+        executor::execute_command("echo START; sleep 1; echo END >&2", None, Some(tx)).await
     });
 
-    let mut snapshots = Vec::new();
-    while let Some(snap) = rx.recv().await {
-        snapshots.push(snap);
+    // The first chunk must arrive before the command finishes.
+    let first = tokio::time::timeout(std::time::Duration::from_millis(800), rx.recv())
+        .await
+        .expect("chunk should stream before the command exits")
+        .unwrap();
+    match first {
+        executor::OutputEvent::Chunk(executor::OutputStream::Stdout, data) => {
+            assert_eq!(data, b"START\n")
+        }
+        other => panic!("unexpected event {other:?}"),
     }
+    let mut rest = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        rest.push(ev);
+    }
+    assert!(rest.iter().any(|e| matches!(
+        e,
+        executor::OutputEvent::Chunk(executor::OutputStream::Stderr, d) if d == b"END\n"
+    )));
 
     let result = handle.await.unwrap().unwrap();
     assert_eq!(result.exit_code, 0);
     assert!(
-        result.stdout.contains("START") && result.stdout.contains("END"),
-        "final output should be complete, got: {:?}",
-        result.stdout
-    );
-
-    assert!(
-        !snapshots.is_empty(),
-        "expected at least one mid-run progress snapshot"
-    );
-    assert!(
-        snapshots
-            .iter()
-            .any(|(out, _)| out.contains("START") && !out.contains("END")),
-        "expected an intermediate snapshot before completion, got: {snapshots:?}"
+        result.stdout.is_empty(),
+        "streamed output is not duplicated in memory"
     );
 }
 
-// Partial-output flushes persist for a running run, but are a no-op once the
-// run is finalized — so a late flush can never truncate the final output.
+// Timeouts kill the whole process group (including background children).
 #[tokio::test]
-async fn test_update_job_run_output_guarded_by_status() {
-    let (database, path) = setup_db().await;
-    let conn = database.connect().await.unwrap();
-
-    let task = make_test_task("stream-task", "true");
-    let created = db::tasks::create(&conn, &task).await.unwrap();
-
-    let mut run = JobRun {
-        id: String::new(),
-        task_id: created.id.clone(),
-        started_at: String::new(),
-        finished_at: None,
-        exit_code: None,
-        stdout: String::new(),
-        stderr: String::new(),
-        status: JobRunStatus::Running,
-        attempt: 1,
-        duration_ms: None,
-    };
-    run = db::runs::create_job_run(&conn, &run).await.unwrap();
-
-    // While running, partial output is persisted.
-    db::runs::update_job_run_output(&conn, &run.id, "partial out", "partial err")
+async fn test_executor_timeout_kills_process_group() {
+    let marker = std::env::temp_dir().join(format!("cron-rs-pg-{}", uuid::Uuid::new_v4()));
+    let cmd = format!("(sleep 3; touch {}) & sleep 30", marker.display());
+    let result = executor::execute_command(&cmd, Some(1), None)
         .await
         .unwrap();
-    let fetched = db::runs::get_job_run_by_id(&conn, &run.id).await.unwrap();
-    assert_eq!(fetched.stdout, "partial out");
-    assert_eq!(fetched.stderr, "partial err");
-
-    // Finalize the run with its authoritative output.
-    run.status = JobRunStatus::Success;
-    run.stdout = "final out".to_string();
-    run.stderr = "final err".to_string();
-    run.exit_code = Some(0);
-    run.finished_at = Some("2026-01-01T00:00:00Z".to_string());
-    db::runs::update_job_run(&conn, &run).await.unwrap();
-
-    // A flush arriving after finalization must not change anything.
-    db::runs::update_job_run_output(&conn, &run.id, "stale out", "stale err")
-        .await
-        .unwrap();
-    let after = db::runs::get_job_run_by_id(&conn, &run.id).await.unwrap();
-    assert_eq!(
-        after.stdout, "final out",
-        "a late flush must not truncate the final output"
+    assert!(result.timed_out);
+    assert_eq!(result.exit_code, -1);
+    assert!(result.duration_ms < 10_000);
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+    assert!(
+        !marker.exists(),
+        "background child should have been killed with the group"
     );
-    assert_eq!(after.stderr, "final err");
-    assert_eq!(after.status, JobRunStatus::Success);
+}
 
-    cleanup_db(&path);
+// Hook commands get the run context as environment variables.
+#[tokio::test]
+async fn test_executor_passes_env() {
+    let env = vec![("CRON_RS_RUN_STATUS".to_string(), "failed".to_string())];
+    let result =
+        executor::execute_command_with_env("printf %s \"$CRON_RS_RUN_STATUS\"", None, &env, None)
+            .await
+            .unwrap();
+    assert_eq!(result.stdout, "failed");
+}
+
+async fn read_all(
+    conn: &libsql::Connection,
+    run_id: &str,
+    stream: db::output::LogStream,
+) -> String {
+    db::output::read_log(
+        conn,
+        run_id,
+        stream,
+        Some(0),
+        Some(db::output::MAX_LOG_LIMIT),
+        None,
+    )
+    .await
+    .unwrap()
+    .data
 }
 
 // Full runner path: partial output is visible in the DB while the run is still
@@ -396,7 +389,7 @@ async fn test_run_task_persists_partial_output_while_running() {
     // After the run starts and the ~1s tailer flushes — but before END at ~3s —
     // the DB row should already carry the partial output.
     tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
-    let mid = db::runs::list_job_runs(&conn, Some(&created.id), None, None, None, None)
+    let mid = db::runs::list_job_run_summaries(&conn, Some(&created.id), None, None, None, None)
         .await
         .unwrap();
     assert_eq!(mid.len(), 1, "run row should exist while running");
@@ -405,15 +398,14 @@ async fn test_run_task_persists_partial_output_while_running() {
         JobRunStatus::Running,
         "run should still be in flight"
     );
+    let partial = read_all(&conn, &mid[0].id, db::output::LogStream::Stdout).await;
     assert!(
-        mid[0].stdout.contains("START"),
-        "partial output should be visible mid-run, got: {:?}",
-        mid[0].stdout
+        partial.contains("START"),
+        "partial output should be visible mid-run, got: {partial:?}"
     );
     assert!(
-        !mid[0].stdout.contains("END"),
-        "END must not appear before the command finishes, got: {:?}",
-        mid[0].stdout
+        !partial.contains("END"),
+        "END must not appear before the command finishes, got: {partial:?}"
     );
 
     // Let it finish and confirm the authoritative final output landed.
@@ -423,11 +415,178 @@ async fn test_run_task_persists_partial_output_while_running() {
         .await
         .unwrap();
     assert_eq!(done.status, JobRunStatus::Success);
+    let full = read_all(&conn, &done.id, db::output::LogStream::Stdout).await;
     assert!(
-        done.stdout.contains("START") && done.stdout.contains("END"),
-        "final output should be complete, got: {:?}",
-        done.stdout
+        full.contains("START") && full.contains("END"),
+        "final output should be complete, got: {full:?}"
     );
+
+    cleanup_db(&path);
+}
+
+async fn hook(conn: &libsql::Connection, task_id: &str, hook_type: HookType, command: &str) {
+    db::hooks::create(
+        conn,
+        &Hook {
+            id: String::new(),
+            task_id: Some(task_id.to_string()),
+            hook_type,
+            command: command.to_string(),
+            timeout_secs: Some(5),
+            run_order: 0,
+            created_at: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+// max_retries = N gives N + 1 attempts; every attempt's output is kept,
+// separated by a marker, and timeouts retry and fire on_retry_exhausted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_retries_keep_all_output_and_fire_exhausted_hooks() {
+    let (database, path) = setup_db().await;
+    let conn = database.connect().await.unwrap();
+
+    let mut task = make_test_task("timeout-retry", "echo try; sleep 5");
+    task.max_retries = 1;
+    task.retry_delay_secs = 1;
+    task.timeout_secs = Some(1);
+    let created = db::tasks::create(&conn, &task).await.unwrap();
+    hook(
+        &conn,
+        &created.id,
+        HookType::Failure,
+        "printf 'fail:%s:%s' \"$CRON_RS_RUN_STATUS\" \"$CRON_RS_ATTEMPT\"",
+    )
+    .await;
+    hook(
+        &conn,
+        &created.id,
+        HookType::RetryExhausted,
+        "printf 'exhausted:%s' \"$CRON_RS_TASK_NAME\"",
+    )
+    .await;
+
+    let exit = runner::run_task(&created.id, &created.name, path.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(exit, 1);
+
+    let runs = db::runs::list_job_run_summaries(&conn, Some(&created.id), None, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, JobRunStatus::Timeout);
+    assert_eq!(runs[0].attempt, 2, "max_retries=1 means two attempts");
+
+    let out = read_all(&conn, &runs[0].id, db::output::LogStream::Combined).await;
+    assert_eq!(
+        out.matches("try\n").count(),
+        2,
+        "both attempts kept: {out:?}"
+    );
+    assert!(out.contains("--- attempt 2 ---"), "{out:?}");
+    assert!(out.contains("timed out"), "{out:?}");
+
+    let mut hook_out: Vec<String> = db::runs::list_hook_runs(&conn, &runs[0].id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| {
+            assert_eq!(h.status, HookRunStatus::Success);
+            h.stdout
+        })
+        .collect();
+    hook_out.sort();
+    assert_eq!(
+        hook_out,
+        vec![
+            "exhausted:timeout-retry".to_string(),
+            "fail:timeout:2".to_string()
+        ]
+    );
+
+    cleanup_db(&path);
+}
+
+// Output beyond CRON_RS_MAX_OUTPUT_BYTES keeps head + tail and is flagged.
+#[tokio::test]
+async fn output_cap_keeps_head_and_tail() {
+    let (database, path) = setup_db().await;
+    let conn = database.connect().await.unwrap();
+    let task = db::tasks::create(&conn, &make_test_task("cap", "true"))
+        .await
+        .unwrap();
+    let run = db::runs::create_job_run(
+        &conn,
+        &JobRun {
+            id: String::new(),
+            task_id: task.id.clone(),
+            started_at: String::new(),
+            finished_at: None,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            status: JobRunStatus::Running,
+            attempt: 1,
+            duration_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    use db::output::OutputStream::Stdout;
+    let mut w = db::output::OutputWriter::new(&run.id, 16 * 1024);
+    w.append(&conn, &[(Stdout, b"HEAD".to_vec())])
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        w.append(&conn, &[(Stdout, vec![b'.'; 4096])])
+            .await
+            .unwrap();
+    }
+    w.append(&conn, &[(Stdout, b"TAIL".to_vec())])
+        .await
+        .unwrap();
+
+    let summary = db::runs::get_job_run_summary(&conn, &run.id).await.unwrap();
+    assert_eq!(summary.stdout_bytes, 8 + 20 * 4096);
+    assert!(summary.output_truncated);
+
+    let mut rows = conn
+        .query(
+            "SELECT COALESCE(SUM(length(data)), 0) FROM run_output WHERE run_id = ?1",
+            [run.id.as_str()],
+        )
+        .await
+        .unwrap();
+    let stored: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+    assert!(stored <= 16 * 1024 + 4096, "stored {stored} bytes");
+
+    let head = db::output::read_log(
+        &conn,
+        &run.id,
+        db::output::LogStream::Stdout,
+        Some(0),
+        Some(4),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(head.data, "HEAD");
+    let tail = db::output::read_log(
+        &conn,
+        &run.id,
+        db::output::LogStream::Stdout,
+        None,
+        None,
+        Some(4),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tail.data, "TAIL");
+    assert!(tail.truncated);
 
     cleanup_db(&path);
 }

@@ -32,6 +32,10 @@ impl FromStr for ConcurrencyPolicy {
     }
 }
 
+/// Default delay between retries (seconds). Matches the `tasks` column
+/// default in migration 001 and the web UI.
+pub const DEFAULT_RETRY_DELAY_SECS: i32 = 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,

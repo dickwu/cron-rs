@@ -17,12 +17,20 @@ pub struct Claims {
 /// JWT authentication middleware.
 /// Validates the Authorization: Bearer <token> header and injects claims
 /// into request extensions.
-pub async fn require_auth(request: Request, next: Next) -> Result<Response, Response> {
+pub async fn require_auth(request: Request, next: Next) -> Response {
     let jwt_secret = request
         .extensions()
         .get::<JwtSecret>()
         .map(|s| s.0.clone())
         .unwrap_or_default();
+    // An empty HMAC key makes every token trivially forgeable.
+    if jwt_secret.is_empty() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error": "Server misconfigured: CRON_RS_JWT_SECRET is empty"})),
+        )
+            .into_response();
+    }
 
     let auth_header = request
         .headers()
@@ -35,11 +43,11 @@ pub async fn require_auth(request: Request, next: Next) -> Result<Response, Resp
             header.strip_prefix("Bearer ").unwrap().to_string()
         }
         _ => {
-            return Err((
+            return (
                 StatusCode::UNAUTHORIZED,
                 axum::Json(json!({"error": "Missing or invalid Authorization header"})),
             )
-                .into_response());
+                .into_response();
         }
     };
 
@@ -49,12 +57,12 @@ pub async fn require_auth(request: Request, next: Next) -> Result<Response, Resp
         &DecodingKey::from_secret(jwt_secret.as_bytes()),
         &validation,
     ) {
-        Ok(_token_data) => Ok(next.run(request).await),
-        Err(_) => Err((
+        Ok(_token_data) => next.run(request).await,
+        Err(_) => (
             StatusCode::UNAUTHORIZED,
             axum::Json(json!({"error": "Invalid or expired token"})),
         )
-            .into_response()),
+            .into_response(),
     }
 }
 

@@ -50,10 +50,10 @@ The **daemon** exposes the API and manages systemd unit files. When a timer fire
 # 1. Initialize (creates config, DB, and admin credentials)
 cron-rs init
 
-# Or initialize from a non-interactive SSH session
-cron-rs init \
+# Or initialize from a non-interactive SSH session (password on stdin, never argv)
+printf '%s' "$ADMIN_PASSWORD" | cron-rs init \
   --username admin \
-  --password 'change-this-password' \
+  --password-stdin \
   --host 0.0.0.0 \
   --port 9746
 
@@ -61,12 +61,15 @@ cron-rs init \
 cron-rs import
 
 # 3. Install and start the daemon as a user systemd service
+#    (and keep user timers running after you log out)
 cron-rs service install --host 0.0.0.0 --start
+sudo loginctl enable-linger "$USER"
 
 # 4. Create a task
 cron-rs task create my-backup \
   --command "/usr/local/bin/backup.sh" \
-  --schedule "*-*-* 02:00:00"
+  --schedule "*-*-* 02:00:00" \
+  --tags backup,nightly
 
 # 5. Check status
 cron-rs status
@@ -89,7 +92,10 @@ cargo install --git https://github.com/dickwu/cron-rs
 | Command | Description |
 |---------|-------------|
 | `cron-rs init` | Interactive first-time setup |
-| `cron-rs init --username <u> --password <p> --host 0.0.0.0` | Non-interactive SSH/server setup |
+| `cron-rs init --username <u> --password-stdin --host 0.0.0.0` | Non-interactive SSH/server setup (password read from stdin) |
+| `cron-rs init --force` | Overwrite an existing `.env` (new JWT secret: all tokens become invalid) |
+| `cron-rs passwd [--password-stdin] [--rotate-secret]` | Change the admin password in `.env` (optionally rotate the JWT secret) |
+| `cron-rs login [--username <u>] [--password-stdin]` | Log in and save the token to `~/.config/cron-rs/token` (mode 0600) |
 | `cron-rs daemon` | Start the API server in the foreground |
 | `cron-rs daemon --host 0.0.0.0 --port 9746` | Start the API server with runtime bind overrides |
 | `cron-rs service install --host 0.0.0.0 --start` | Install and start the daemon with `systemctl --user` |
@@ -102,12 +108,12 @@ cargo install --git https://github.com/dickwu/cron-rs
 | `cron-rs import --dry-run` | Preview import candidates without changing the DB |
 | `cron-rs status` | Show status of all tasks |
 | `cron-rs doctor` | Diagnose common issues |
-| `cron-rs regenerate` | Regenerate systemd units from DB |
-| `cron-rs regenerate --rewrite-all` | Explicitly rewrite every generated systemd unit |
+| `cron-rs regenerate` | Regenerate systemd units from DB and remove orphaned cron-rs units |
+| `cron-rs regenerate --rewrite-all` | Deprecated alias: `regenerate` always rewrites every unit |
 | `cron-rs task list` | List all tasks |
-| `cron-rs task create <name>` | Create a task (`--command`, `--schedule`) |
+| `cron-rs task create <name>` | Create a task (`--command`, `--schedule`, `--tag`/`--tags`, `--local`) |
 | `cron-rs task show <name\|id>` | Show task details |
-| `cron-rs task edit <name\|id>` | Edit a task |
+| `cron-rs task edit <name\|id>` | Edit a task (`--name`, `--tag`/`--tags`, `--clear-tags`, `--no-timeout`, `--no-lock-key`, `--no-sandbox-profile`, `--local`) |
 | `cron-rs task delete <name\|id>` | Delete a task |
 | `cron-rs task enable <name\|id>` | Enable a task |
 | `cron-rs task disable <name\|id>` | Disable a task |
@@ -117,6 +123,59 @@ cargo install --git https://github.com/dickwu/cron-rs
 | `cron-rs hook remove <id>` | Remove a hook |
 | `cron-rs runs list` | List recent runs (`--task`, `--status`, `--limit`) |
 | `cron-rs runs show <id>` | Show run details |
+
+### Tags
+
+`task create` and `task edit` accept `--tag <t>` (repeatable) and/or
+`--tags a,b`; both are merged (trimmed, de-duplicated, order preserved) into
+the API's `tags` field. On `edit`, passing any tag flag replaces the task's
+tags; `--clear-tags` removes them all; omitting them leaves tags unchanged.
+
+```bash
+cron-rs task create db-backup --command /usr/local/bin/backup.sh \
+  --schedule '*-*-* 02:00:00' --tag backup --tag nightly
+cron-rs task edit db-backup --tags backup,critical
+```
+
+### Non-interactive use (automation, CI, SSH scripts)
+
+CLI commands that talk to the daemon resolve credentials in this order:
+
+1. `CRON_RS_TOKEN` environment variable (a JWT from `POST /api/v1/auth/login`
+   or `cron-rs login`; never written to disk).
+2. `~/.config/cron-rs/token`, written with mode `0600` by `cron-rs login`
+   (or after a successful interactive prompt).
+3. An interactive username/password prompt -- **only when stdin is a TTY**.
+
+When stdin is not a terminal the CLI never prompts; it exits non-zero with a
+message naming these options:
+
+```bash
+# a) Token in the environment
+export CRON_RS_TOKEN="$(curl -s -X POST http://127.0.0.1:9746/api/v1/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username":"admin","password":"..."}' | jq -r .token)"
+
+# b) Log in once, token saved 0600
+printf '%s' "$ADMIN_PASSWORD" | cron-rs login --username admin --password-stdin
+
+# c) Local mode: no daemon, no credentials
+cron-rs task create nightly-report --command /opt/report.sh \
+  --schedule '*-*-* 03:00:00' --tags reports --local
+cron-rs task edit nightly-report --schedule '*-*-* 04:00:00' --local
+```
+
+`--local` (on `task create` / `task edit`) skips HTTP entirely: it opens the
+database from `<config-dir>/.env` (`CRON_RS_DB`) and runs the *same* handler
+code the daemon uses, writing the systemd units with `systemctl --user` --
+identical validation, stagger, and unit generation. Requirements: run as the
+same OS user as the daemon (so you can read the 0600 DB and reach that user's
+systemd manager; for a root-installed daemon that means root). The running
+daemon picks the change up from the database (its SSE poller emits the usual
+`task_created` / `task_updated` events).
+
+The CLI connects to `CRON_RS_HOST:CRON_RS_PORT` from the config (a wildcard
+bind such as `0.0.0.0` is mapped to `127.0.0.1`).
 
 ## API Endpoints
 
@@ -140,12 +199,30 @@ All endpoints under `/api/v1/` require JWT auth (`Authorization: Bearer <token>`
 | POST | `/api/v1/tasks/{id}/hooks` | Create hook |
 | PUT | `/api/v1/hooks/{id}` | Update hook |
 | DELETE | `/api/v1/hooks/{id}` | Delete hook |
-| GET | `/api/v1/runs` | List runs |
-| GET | `/api/v1/runs/{id}` | Get run details |
+| GET | `/api/v1/tasks/{id}/detail` | Task + hooks + recent runs in one call |
+| GET | `/api/v1/hooks/global` | List global hooks |
+| POST | `/api/v1/hooks/global` | Create global hook |
+| GET | `/api/v1/runs` | List runs: `{runs, next_cursor}`; `?task_id=&status=&since=24h&limit=50&before=<next_cursor>` (keyset, max 500) |
+| GET | `/api/v1/runs/{id}` | Run summary (no output; `?include_output=true` inlines the last 1 MiB) |
+| GET | `/api/v1/runs/{id}/log` | Paged output: `?stream=stdout\|stderr\|combined&offset=&limit=` (default 64 KiB, max 1 MiB) or `&tail=N` |
+| GET | `/api/v1/runs/{id}/log/download` | Full stored output as a streamed attachment (`?stream=`) |
 | GET | `/api/v1/runs/{id}/hooks` | List hook runs for a run |
-| GET | `/api/v1/tasks/{id}/runs` | List runs for task |
-| GET | `/api/v1/schedule/preview` | Preview schedule times (`?expr=...&count=5`) |
-| GET | `/api/v1/events` | SSE event stream |
+| GET | `/api/v1/tasks/{id}/runs` | List runs for task (same paging as `/runs`) |
+| GET | `/api/v1/dashboard/{summary,runs,activity,heatmap,task-activity}` | Dashboard aggregates |
+| GET/PUT | `/api/v1/settings` | Settings (e.g. `retention_days`, default 30; `0` keeps runs forever) |
+| GET | `/api/v1/schedule/preview` | Validate an OnCalendar expression via `systemd-analyze` and return the next times (`?expr=...&count=5`) |
+| GET | `/api/v1/events` | SSE event stream, polled from the DB once a second. Events: `task_created`, `task_updated`, `task_deleted`, `task_enabled`, `task_disabled` (`{task}` / `{task_id}`); `run_started`, `run_completed`, `run_failed`, `run_updated` (`{run}` summary, never output); `run_output` (`{run_id, task_id, stdout_bytes, stderr_bytes, next_offset}`, fetch the bytes from `/runs/{id}/log`); `hook_fired` (`{hook_run}`); `heartbeat` |
+
+`PUT /api/v1/tasks/{id}` is a partial update: an absent field keeps its
+value, an explicit `null` clears nullable fields (`timeout_secs`, `lock_key`,
+`sandbox_profile`, `description`). `/api/v1/status` includes the configured
+`timezone`. `POST /tasks/{id}/trigger` starts the task's systemd service (so
+locks, sandboxing and hooks apply exactly as for timer runs). The legacy bare
+array from `/runs` is still available with `?format=array&offset=` (deprecated).
+
+Run output is stored in chunks per stream, capped at `CRON_RS_MAX_OUTPUT_BYTES`
+per stream (default 4M; the head and tail are kept and the middle elided).
+Responses are gzip/br-compressed when the client accepts it.
 
 ## Configuration
 
@@ -161,8 +238,39 @@ Configuration is stored in `~/cron-rs/.env` (created by `cron-rs init`).
 | `CRON_RS_DB` | `~/cron-rs/cron-rs.db` | Database path |
 | `CRON_RS_TOKEN_EXPIRY` | `24h` | JWT token expiry |
 | `CRON_RS_CONFIG_DIR` | `~/cron-rs` | Config directory |
-| `CRON_RS_CORS_ORIGIN` | -- | CORS origin (for external web UI) |
+| `CRON_RS_CORS_ORIGIN` | -- (any origin) | Comma-separated allowed origins, e.g. `http://10.0.0.5:3000`; `none` = same-origin only. See Security. |
+| `CRON_RS_TOKEN` | -- | CLI only: bearer token used instead of the saved token / prompt |
+| `CRON_RS_MAX_OUTPUT_BYTES` | `4M` | Per-stream stored output cap (`K`/`M`/`G` suffixes, min 4K) |
+| `CRON_RS_LOCK_DIR` | see description | Directory for shared `lock_key` flock files. Default: `/run/cron-rs/locks` as root, otherwise `$XDG_RUNTIME_DIR/cron-rs/locks`, else `<db dir>/locks` |
+| `CRON_RS_STAFF_API_DIR` | `/server/staff-api` | Application root used by the `staff-api-hyperf` sandbox profile (`<dir>/runtime` is writable) |
 | `CRON_RS_TIMEZONE` | -- | IANA zone (e.g. `America/Vancouver`) appended to every generated `OnCalendar=` so timers fire in that zone instead of the host system zone. Run `cron-rs regenerate` after changing. |
+
+Run retention is a database setting (`retention_days`, default 30, editable in
+the dashboard's Settings page or `PUT /api/v1/settings`); the daemon prunes
+older runs, their output and hook runs at startup and then daily.
+
+## Security
+
+- `.env`, the SQLite database, and `~/.config/cron-rs/token` are written with
+  mode `0600` (directories `0700`); an existing database file is tightened to
+  `0600` when opened.
+- The daemon refuses to start with an empty `CRON_RS_JWT_SECRET` (and
+  authenticated routes return 500 rather than accepting tokens signed with an
+  empty key). It warns when the secret is shorter than 32 bytes.
+- Login is rate-limited per client IP: after 5 failures within 5 minutes the
+  endpoint returns `429` with `Retry-After`. Password checks are
+  constant-time (Argon2 or constant-time compare).
+- Passwords are never needed on the command line: use the interactive prompt,
+  `--password-stdin`, `CRON_RS_TOKEN`, or `--local`. `init --password` still
+  works but warns (it is visible in `ps` and shell history).
+- CORS: by default any origin may call the API. This is safe-by-design because
+  auth is a bearer token in the `Authorization` header (no cookies), so a
+  foreign page cannot ride on a user's session; it keeps the standalone
+  `cron-rs-web` dev server (`:3000`) working. Set `CRON_RS_CORS_ORIGIN` to a
+  comma-separated allow-list to restrict it, or `none` when you only use the
+  embedded dashboard.
+- Bind to `127.0.0.1` (the default) unless you need remote access, and put a
+  TLS-terminating proxy in front when exposing it beyond a trusted network.
 
 ## Importing Existing Schedules
 
@@ -209,7 +317,7 @@ Hyperf-related tasks so generated units use a shared `flock`:
 ```bash
 cron-rs task edit staff-api-sync-patient-increment --lock-key staff-api-boot
 cron-rs task edit staff-api-sync-patient-increment --sandbox-profile staff-api-hyperf
-cron-rs regenerate --rewrite-all
+cron-rs regenerate
 ```
 
 With a lock key set, the generated service wraps `cron-rs run`:
@@ -219,7 +327,9 @@ ExecStart=/usr/bin/flock --exclusive --wait 120 /run/cron-rs/locks/staff-api-boo
           /path/to/cron-rs run --task-id ... --task-name ... --db-path ...
 ```
 
-The daemon creates `/run/cron-rs/locks` on startup. The directory is volatile
+The daemon creates the lock directory on startup (`/run/cron-rs/locks` when
+running as root, `$XDG_RUNTIME_DIR/cron-rs/locks` for a user daemon; override
+with `CRON_RS_LOCK_DIR`, and point the companion service below at the same path). The directory is volatile
 and only stores zero-byte lock sentinels.
 
 For Hyperf tasks, `--sandbox-profile staff-api-hyperf` adds systemd hardening to
@@ -228,7 +338,9 @@ writes to:
 
 - the cron-rs database directory, for run records and concurrency locks
 - `/run/cron-rs/locks`, for shared boot locks
-- `/server/staff-api/runtime`, for Hyperf's runtime/cache files
+- `/server/staff-api/runtime`, for Hyperf's runtime/cache files (set
+  `CRON_RS_STAFF_API_DIR` in the daemon's `.env` if the app lives elsewhere,
+  then `cron-rs regenerate`)
 
 The profile also enables settings such as `NoNewPrivileges=true`,
 `PrivateTmp=true`, `PrivateDevices=true`, and `ProtectSystem=strict`.
@@ -272,6 +384,14 @@ cargo build --release --features embed-web
 # Open the management page
 open http://10.101.0.18:9746/
 ```
+
+Release binaries are published in two flavours: `cron-rs-<target>.tar.gz`
+(API only) and `cron-rs-web-<target>.tar.gz` (dashboard embedded).
+
+Embedded assets are served with a content-hash `ETag` (conditional requests
+get `304`), `Cache-Control: no-cache` for HTML, and
+`public, max-age=31536000, immutable` for the content-hashed `_next/static/`
+files.
 
 The API remains available under `/api/v1/*`, and all other browser routes fall
 back to the dashboard. This is the simplest way to expose a single management

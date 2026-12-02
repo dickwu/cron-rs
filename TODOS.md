@@ -1,22 +1,37 @@
 # TODOS
 
-## Post-v1
+## Done
 
-### DB Retention Policy
-Auto-delete job_runs and hook_runs older than N days. Without cleanup, the SQLite DB
-grows unbounded (~500MB/year for a task running every minute). Configurable via
-`CRON_RS_RETENTION_DAYS=30` in `.env`. Implement as a periodic cleanup in the daemon
-(e.g., once per hour). Depends on: DB layer complete.
+### DB Retention Policy (0.1.6)
+Runs, their chunked output and hook runs older than `retention_days` are pruned
+by the daemon at startup and then daily. Retention is **not** an env var: it is
+stored in the `settings` table (`retention_days`, default 30, `0` = keep
+forever) and edited from the dashboard Settings page or `PUT /api/v1/settings`.
 
-### OnCalendar Validation
-Validate OnCalendar expressions at task creation time by shelling out to
-`systemd-analyze calendar "expression"`. Currently, invalid expressions create
-timer files that fail silently — the error only appears in journalctl while the
-API returns 200. The validation response could also include the next trigger time.
-Depends on: API + systemd layer.
+### OnCalendar Validation (0.1.6)
+Task create/update validates schedules with `systemd-analyze calendar` and
+returns 400 on invalid expressions. `GET /api/v1/schedule/preview?expr=...&count=N`
+returns the next trigger times computed by systemd.
 
-### Password Change Command
-Add `cron-rs passwd` to change admin password without manually editing `.env`.
-Currently requires: stop daemon, manually hash password, edit file, restart.
-Could also support `cron-rs init --reset` to regenerate JWT secret (invalidates
-all tokens). Depends on: `cron-rs init` implementation.
+### Password Change Command (0.1.6)
+`cron-rs passwd` (interactive, or `--password-stdin`) rewrites the Argon2 hash
+in `<config-dir>/.env` (mode 0600); `--rotate-secret` also generates a new JWT
+secret, invalidating all issued tokens. Restart the daemon to apply
+(`cron-rs service restart`). `cron-rs init --force` re-runs setup over an
+existing `.env` (new secret); without `--force` init refuses unless confirmed
+at a TTY.
+
+## Open
+
+### Live config reload
+`passwd` and `.env` edits require a daemon restart. Consider re-reading `.env`
+on SIGHUP.
+
+### Login limiter across restarts
+The login rate limiter is in-memory per daemon process; a restart resets it.
+Acceptable for a single-host admin tool, revisit if the API is exposed widely.
+
+### Local-mode events
+`task create/edit --local` writes directly to the DB; a running daemon emits SSE
+events for it via its once-a-second DB poller. A future `delete/enable/disable
+--local` would follow the same pattern.

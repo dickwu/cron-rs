@@ -1,15 +1,19 @@
 use std::io::{self, Write};
+use std::path::Path;
 
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHasher};
 
+use crate::cli::client::{prompt_password, read_secret_from_stdin, stdin_is_tty};
 use crate::config::Config;
 
 #[derive(Debug, Default)]
 pub struct InitOptions {
     pub username: Option<String>,
     pub password: Option<String>,
+    pub password_stdin: bool,
+    pub force: bool,
     pub host: Option<String>,
     pub port: Option<u16>,
     pub config_dir: Option<String>,
@@ -22,6 +26,7 @@ pub async fn run_init(options: InitOptions) -> anyhow::Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| String::from("/root"));
     let has_cli_options = options.username.is_some()
         || options.password.is_some()
+        || options.password_stdin
         || options.host.is_some()
         || options.port.is_some()
         || options.config_dir.is_some()
@@ -32,31 +37,58 @@ pub async fn run_init(options: InitOptions) -> anyhow::Result<()> {
         .map(|p| Config::expand_path(p, &home))
         .unwrap_or_else(|| Config::default_config_dir_for_home(&home));
 
+    let env_path = config_dir.join(".env");
+    if env_path.exists() && !options.force {
+        if !stdin_is_tty() || options.password_stdin {
+            anyhow::bail!(
+                "{} already exists; pass --force to overwrite it (this generates a new JWT secret and logs every client out), or use `cron-rs passwd` to change only the password",
+                env_path.display()
+            );
+        }
+        let answer = prompt_with_default(
+            &format!(
+                "{} already exists. Overwrite it (new JWT secret, all tokens invalidated)? [y/N]",
+                env_path.display()
+            ),
+            "n",
+        )?;
+        if !matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
+            anyhow::bail!("aborted; existing configuration left unchanged");
+        }
+    }
+
     println!("=== cron-rs setup ===");
     println!();
 
+    let interactive = stdin_is_tty() && !options.password_stdin;
     let username = match options.username {
         Some(username) if !username.trim().is_empty() => username.trim().to_string(),
-        _ if has_cli_options => "admin".to_string(),
+        _ if has_cli_options || !interactive => "admin".to_string(),
         _ => prompt_with_default("Admin username", "admin")?,
     };
 
-    let password_arg_provided = options.password.is_some();
-    let password = match options.password {
-        Some(password) => password,
-        None => prompt_required("Admin password")?,
+    let password = if let Some(password) = options.password {
+        eprintln!(
+            "warning: --password is visible in `ps` and shell history; prefer the prompt or --password-stdin"
+        );
+        password
+    } else if options.password_stdin {
+        read_secret_from_stdin()?
+    } else if !interactive {
+        anyhow::bail!(
+            "no password given and stdin is not a terminal; pipe it with --password-stdin, e.g.\n  printf '%s' \"$PASSWORD\" | cron-rs init --password-stdin"
+        );
+    } else {
+        let password = prompt_password("Admin password")?;
+        let confirm = prompt_password("Confirm password")?;
+        if password != confirm {
+            anyhow::bail!("Passwords do not match");
+        }
+        password
     };
 
     if password.is_empty() {
         anyhow::bail!("Password cannot be empty");
-    }
-
-    if !password_arg_provided {
-        let confirm = prompt_required("Confirm password")?;
-
-        if password != confirm {
-            anyhow::bail!("Passwords do not match");
-        }
     }
 
     let host = options.host.unwrap_or_else(|| "127.0.0.1".to_string());
@@ -64,19 +96,12 @@ pub async fn run_init(options: InitOptions) -> anyhow::Result<()> {
 
     // Hash password with argon2
     println!("Hashing password...");
-    let salt = SaltString::generate(&mut OsRng);
-    let argon2 = Argon2::default();
-    let password_hash = argon2
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| anyhow::anyhow!("Failed to hash password: {}", e))?
-        .to_string();
+    let password_hash = hash_password(&password)?;
 
-    // Generate random JWT secret (32 bytes hex)
-    let jwt_bytes: [u8; 32] = rand::random();
-    let jwt_secret = hex::encode(jwt_bytes);
+    let jwt_secret = new_jwt_secret();
 
     // Ensure config directory exists
-    std::fs::create_dir_all(&config_dir)?;
+    crate::fsutil::create_private_dir(&config_dir)?;
 
     // Build .env content
     let db_path = options
@@ -106,11 +131,13 @@ CRON_RS_CONFIG_DIR={config_dir}
         config_dir = dotenv_quote(&config_dir.display().to_string()),
     );
 
-    let env_path = config_dir.join(".env");
-    std::fs::write(&env_path, &env_content)?;
+    crate::fsutil::write_private(&env_path, env_content.as_bytes())?;
 
     println!();
-    println!("Configuration written to: {}", env_path.display());
+    println!(
+        "Configuration written to: {} (mode 0600)",
+        env_path.display()
+    );
     println!();
     println!("Next steps:");
     println!("  1. Import existing schedules: cron-rs import");
@@ -142,12 +169,93 @@ fn prompt_with_default(label: &str, default: &str) -> anyhow::Result<String> {
     })
 }
 
-fn prompt_required(label: &str) -> anyhow::Result<String> {
-    print!("{label}: ");
-    io::stdout().flush()?;
-    let mut value = String::new();
-    io::stdin().read_line(&mut value)?;
-    Ok(value.trim().to_string())
+/// 32 random bytes, hex encoded.
+fn new_jwt_secret() -> String {
+    let jwt_bytes: [u8; 32] = rand::random();
+    hex::encode(jwt_bytes)
+}
+
+fn hash_password(password: &str) -> anyhow::Result<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Ok(Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| anyhow::anyhow!("Failed to hash password: {}", e))?
+        .to_string())
+}
+
+/// Replace (or append) `KEY=value` lines in a dotenv file, leaving every
+/// other line untouched.
+pub fn set_env_vars(content: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = Vec::new();
+    let mut seen = vec![false; vars.len()];
+    for line in content.lines() {
+        let key = line
+            .trim_start()
+            .trim_start_matches("export ")
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim();
+        match vars.iter().position(|(k, _)| *k == key) {
+            Some(i) if !seen[i] => {
+                seen[i] = true;
+                out.push(format!("{}={}", vars[i].0, dotenv_quote(vars[i].1)));
+            }
+            Some(_) => {} // drop duplicate definitions
+            None => out.push(line.to_string()),
+        }
+    }
+    for (i, (k, v)) in vars.iter().enumerate() {
+        if !seen[i] {
+            out.push(format!("{}={}", k, dotenv_quote(v)));
+        }
+    }
+    let mut joined = out.join("\n");
+    joined.push('\n');
+    joined
+}
+
+/// `cron-rs passwd`: re-hash the admin password in `<config-dir>/.env`.
+pub fn run_passwd(password_stdin: bool, rotate_secret: bool) -> anyhow::Result<()> {
+    let config = Config::load()?;
+    let env_path = config.config_dir.join(".env");
+    passwd_at(&env_path, password_stdin, rotate_secret)?;
+    println!("Password updated in {} (mode 0600).", env_path.display());
+    if rotate_secret {
+        println!("JWT secret rotated: every client must log in again.");
+    }
+    println!("Restart the daemon to apply: cron-rs service restart");
+    Ok(())
+}
+
+fn passwd_at(env_path: &Path, password_stdin: bool, rotate_secret: bool) -> anyhow::Result<()> {
+    let content = std::fs::read_to_string(env_path).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot read {}: {} (run `cron-rs init` first)",
+            env_path.display(),
+            e
+        )
+    })?;
+    let password = if password_stdin {
+        read_secret_from_stdin()?
+    } else {
+        let password = prompt_password("New password")?;
+        if password != prompt_password("Confirm password")? {
+            anyhow::bail!("Passwords do not match");
+        }
+        password
+    };
+    if password.is_empty() {
+        anyhow::bail!("Password cannot be empty");
+    }
+    let hash = hash_password(&password)?;
+    let secret = new_jwt_secret();
+    let mut vars = vec![("CRON_RS_PASSWORD", hash.as_str())];
+    if rotate_secret {
+        vars.push(("CRON_RS_JWT_SECRET", secret.as_str()));
+    }
+    crate::fsutil::write_private(env_path, set_env_vars(&content, &vars).as_bytes())?;
+    Ok(())
 }
 
 fn dotenv_quote(value: &str) -> String {
@@ -156,7 +264,28 @@ fn dotenv_quote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::dotenv_quote;
+    use super::{dotenv_quote, set_env_vars};
+
+    #[test]
+    fn set_env_vars_replaces_and_appends_preserving_other_lines() {
+        let content =
+            "# comment\nCRON_RS_USERNAME='admin'\nCRON_RS_PASSWORD='old'\nCRON_RS_PORT=9746\n";
+        let out = set_env_vars(
+            content,
+            &[
+                ("CRON_RS_PASSWORD", "$argon2id$x"),
+                ("CRON_RS_JWT_SECRET", "s"),
+            ],
+        );
+        assert_eq!(
+            out,
+            "# comment\nCRON_RS_USERNAME='admin'\nCRON_RS_PASSWORD='$argon2id$x'\nCRON_RS_PORT=9746\nCRON_RS_JWT_SECRET='s'\n"
+        );
+        let parsed: Vec<_> = dotenvy::from_read_iter(out.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(parsed.contains(&("CRON_RS_PASSWORD".to_string(), "$argon2id$x".to_string())));
+    }
 
     #[test]
     fn dotenv_quote_preserves_argon2_hash_dollars() {

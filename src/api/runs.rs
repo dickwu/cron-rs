@@ -1,6 +1,13 @@
+//! Run endpoints.
+//!
+//! List and detail endpoints return metadata only: output can be many MB per
+//! run, so it is served separately and incrementally by
+//! `GET /api/v1/runs/{id}/log` (paged) and `/log/download` (streamed).
+
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -9,82 +16,75 @@ use tracing::error;
 use super::AppState;
 use crate::db;
 use crate::db::helpers::{since_cutoff, DbError};
-use crate::models::{HookRun, JobRun, JobRunStatus, JobRunSummary};
+use crate::db::output::{read_log, LogStream, MAX_LOG_LIMIT};
+use crate::db::runs::{RunCursor, RunFilter};
+use crate::models::{HookRun, JobRunStatus, JobRunSummary};
+
+/// Default page size for run lists.
+pub const DEFAULT_RUN_PAGE: i64 = 50;
+/// Maximum page size for run lists.
+pub const MAX_RUN_PAGE: i64 = 500;
 
 // --- Request/Response types ---
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ListRunsQuery {
     pub task_id: Option<String>,
     pub status: Option<String>,
+    /// Page size: default 50, max 500.
     pub limit: Option<i64>,
-    pub offset: Option<i64>,
-    /// When true, list responses include stdout/stderr. List endpoints default
-    /// to summary rows; detail endpoints always include captured output.
-    pub include_output: Option<bool>,
-    /// Time-window filter. Accepts either a relative duration (`24h`, `7d`,
-    /// `30d`) or an absolute RFC 3339 timestamp. Rows older than the resolved
-    /// cutoff are excluded by SQL `WHERE started_at >= ?` (indexed scan via
-    /// `idx_job_runs_started_at`).
+    /// Keyset cursor: the `next_cursor` of the previous page (a run id), or
+    /// an RFC 3339 timestamp (runs that started strictly before it).
+    pub before: Option<String>,
+    /// Time-window filter: relative (`24h`, `7d`) or RFC 3339.
     pub since: Option<String>,
+    /// `format=array` returns the pre-0.1.6 bare JSON array and honours
+    /// `offset`. Deprecated; the default is `{runs, next_cursor}`.
+    pub format: Option<String>,
+    /// Only with `format=array`.
+    pub offset: Option<i64>,
+}
+
+/// Paged run list.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RunPage {
+    pub runs: Vec<JobRunSummary>,
+    /// Pass as `before=` to get the next page; null on the last page.
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GetRunQuery {
+    /// Include (up to the last 1 MiB of) stdout/stderr inline. Prefer
+    /// `/runs/{id}/log`.
+    pub include_output: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct RunResponse {
-    pub id: String,
-    pub task_id: String,
-    pub started_at: String,
-    pub finished_at: Option<String>,
-    pub exit_code: Option<i32>,
+pub struct RunWithOutputResponse {
+    #[serde(flatten)]
+    pub run: JobRunSummary,
     pub stdout: String,
     pub stderr: String,
-    pub status: JobRunStatus,
-    pub attempt: i32,
-    pub duration_ms: Option<i64>,
+    /// True when stdout/stderr here are only the tail of the stored output.
+    pub output_capped: bool,
 }
 
-impl From<JobRun> for RunResponse {
-    fn from(r: JobRun) -> Self {
-        RunResponse {
-            id: r.id,
-            task_id: r.task_id,
-            started_at: r.started_at,
-            finished_at: r.finished_at,
-            exit_code: r.exit_code,
-            stdout: r.stdout,
-            stderr: r.stderr,
-            status: r.status,
-            attempt: r.attempt,
-            duration_ms: r.duration_ms,
-        }
-    }
+#[derive(Debug, Default, Deserialize)]
+pub struct LogQuery {
+    #[serde(default)]
+    pub stream: LogStream,
+    pub offset: Option<i64>,
+    /// Max bytes to return: default 64 KiB, max 1 MiB.
+    pub limit: Option<i64>,
+    /// Return the last N bytes (capped by `limit`); overrides `offset`.
+    pub tail: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct RunSummaryResponse {
-    pub id: String,
-    pub task_id: String,
-    pub started_at: String,
-    pub finished_at: Option<String>,
-    pub exit_code: Option<i32>,
-    pub status: JobRunStatus,
-    pub attempt: i32,
-    pub duration_ms: Option<i64>,
-}
-
-impl From<JobRunSummary> for RunSummaryResponse {
-    fn from(r: JobRunSummary) -> Self {
-        RunSummaryResponse {
-            id: r.id,
-            task_id: r.task_id,
-            started_at: r.started_at,
-            finished_at: r.finished_at,
-            exit_code: r.exit_code,
-            status: r.status,
-            attempt: r.attempt,
-            duration_ms: r.duration_ms,
-        }
-    }
+#[derive(Debug, Default, Deserialize)]
+pub struct DownloadQuery {
+    #[serde(default)]
+    pub stream: LogStream,
 }
 
 #[derive(Debug, Serialize)]
@@ -116,249 +116,325 @@ impl From<HookRun> for HookRunResponse {
     }
 }
 
-// --- Handlers ---
+// --- Helpers ---
 
-/// GET /api/v1/runs
-pub async fn list_runs(
-    State(state): State<AppState>,
-    Query(query): Query<ListRunsQuery>,
-) -> impl IntoResponse {
+fn bad_request(msg: impl Into<String>) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": msg.into()}))).into_response()
+}
+
+fn internal(context: &str, e: impl std::fmt::Display) -> Response {
+    error!("{context}: {e}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error": "Internal server error"})),
+    )
+        .into_response()
+}
+
+fn db_error(context: &str, e: DbError, not_found: &str) -> Response {
+    match e {
+        DbError::NotFound => {
+            (StatusCode::NOT_FOUND, Json(json!({"error": not_found}))).into_response()
+        }
+        DbError::InvalidInput(msg) => bad_request(msg),
+        other => internal(context, other),
+    }
+}
+
+async fn list_runs_inner(
+    state: &AppState,
+    task_id: Option<&str>,
+    query: &ListRunsQuery,
+) -> Response {
+    let status = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => match s.parse::<JobRunStatus>() {
+            Ok(_) => Some(s),
+            Err(e) => return bad_request(e),
+        },
+        None => None,
+    };
+    let cutoff = match query
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => match since_cutoff(s) {
+            Some(c) => Some(c),
+            None => {
+                return bad_request(format!(
+                    "invalid since '{s}' (expected e.g. 24h, 7d or an RFC 3339 timestamp)"
+                ))
+            }
+        },
+        None => None,
+    };
+    let limit = match query.limit {
+        Some(l) if l < 1 => return bad_request("limit must be >= 1"),
+        Some(l) => l.min(MAX_RUN_PAGE),
+        None => DEFAULT_RUN_PAGE,
+    };
+    let legacy = match query.format.as_deref() {
+        None | Some("page") => false,
+        Some("array") => true,
+        Some(other) => return bad_request(format!("unknown format '{other}' (page|array)")),
+    };
+    if query.offset.is_some_and(|o| o < 0) {
+        return bad_request("offset must be >= 0");
+    }
+    if !legacy && query.offset.is_some_and(|o| o > 0) {
+        return bad_request("offset requires format=array; use before=<next_cursor> instead");
+    }
+
     let conn = match state.db.connect().await {
         Ok(c) => c,
-        Err(e) => {
-            error!("Database connection error: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Internal server error"})),
-            )
-                .into_response();
-        }
+        Err(e) => return internal("Database connection error", e),
     };
 
-    let cutoff = query.since.as_deref().and_then(since_cutoff);
-    if query.include_output != Some(true) {
+    if legacy {
         return match db::runs::list_job_run_summaries(
             &conn,
-            query.task_id.as_deref(),
-            query.status.as_deref(),
+            task_id,
+            status,
             cutoff.as_deref(),
-            query.limit,
+            Some(limit),
             query.offset,
         )
         .await
         {
-            Ok(runs) => {
-                let responses: Vec<RunSummaryResponse> =
-                    runs.into_iter().map(RunSummaryResponse::from).collect();
-                (StatusCode::OK, Json(json!(responses))).into_response()
-            }
-            Err(e) => {
-                error!("Failed to list run summaries: {}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": "Internal server error"})),
-                )
-                    .into_response()
-            }
+            Ok(runs) => (StatusCode::OK, Json(json!(runs))).into_response(),
+            Err(e) => internal("Failed to list runs", e),
         };
     }
 
-    match db::runs::list_job_runs(
+    let cursor: Option<RunCursor> = match query
+        .before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(b) => match db::runs::resolve_cursor(&conn, b).await {
+            Ok(c) => Some(c),
+            Err(e) => return db_error("Failed to resolve cursor", e, "Run not found"),
+        },
+        None => None,
+    };
+    let filter = RunFilter {
+        task_id,
+        status,
+        started_after: cutoff.as_deref(),
+    };
+    match db::runs::list_run_page(&conn, filter, cursor.as_ref(), limit).await {
+        Ok((runs, next_cursor)) => {
+            (StatusCode::OK, Json(RunPage { runs, next_cursor })).into_response()
+        }
+        Err(e) => internal("Failed to list runs", e),
+    }
+}
+
+// --- Handlers ---
+
+/// GET /api/v1/runs — keyset-paginated run summaries (no output).
+pub async fn list_runs(
+    State(state): State<AppState>,
+    Query(query): Query<ListRunsQuery>,
+) -> Response {
+    let task_id = query.task_id.clone();
+    list_runs_inner(&state, task_id.as_deref().filter(|s| !s.is_empty()), &query).await
+}
+
+/// GET /api/v1/tasks/:task_id/runs — same as `/runs?task_id=`.
+pub async fn list_task_runs(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Query(query): Query<ListRunsQuery>,
+) -> Response {
+    let conn = match state.db.connect().await {
+        Ok(c) => c,
+        Err(e) => return internal("Database connection error", e),
+    };
+    if let Err(e) = db::tasks::get_by_id(&conn, &task_id).await {
+        return db_error("Database error", e, "Task not found");
+    }
+    drop(conn);
+    list_runs_inner(&state, Some(&task_id), &query).await
+}
+
+/// GET /api/v1/runs/:id — metadata only unless `include_output=true`.
+pub async fn get_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<GetRunQuery>,
+) -> Response {
+    let conn = match state.db.connect().await {
+        Ok(c) => c,
+        Err(e) => return internal("Database connection error", e),
+    };
+    let summary = match db::runs::get_job_run_summary(&conn, &id).await {
+        Ok(s) => s,
+        Err(e) => return db_error("Failed to get run", e, "Run not found"),
+    };
+    if query.include_output != Some(true) {
+        return (StatusCode::OK, Json(summary)).into_response();
+    }
+    match db::runs::get_job_run_with_output(&conn, &id, MAX_LOG_LIMIT).await {
+        Ok(run) => {
+            let output_capped =
+                summary.stdout_bytes > MAX_LOG_LIMIT || summary.stderr_bytes > MAX_LOG_LIMIT;
+            (
+                StatusCode::OK,
+                Json(RunWithOutputResponse {
+                    run: summary,
+                    stdout: run.stdout,
+                    stderr: run.stderr,
+                    output_capped,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => db_error("Failed to get run output", e, "Run not found"),
+    }
+}
+
+/// GET /api/v1/runs/:id/log — one page of output.
+pub async fn get_run_log(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<LogQuery>,
+) -> Response {
+    if query.offset.is_some_and(|o| o < 0) {
+        return bad_request("offset must be >= 0");
+    }
+    if query.limit.is_some_and(|l| l < 1) {
+        return bad_request("limit must be >= 1");
+    }
+    if query.tail.is_some_and(|t| t < 0) {
+        return bad_request("tail must be >= 0");
+    }
+    let conn = match state.db.connect().await {
+        Ok(c) => c,
+        Err(e) => return internal("Database connection error", e),
+    };
+    match read_log(
         &conn,
-        query.task_id.as_deref(),
-        query.status.as_deref(),
-        cutoff.as_deref(),
-        query.limit,
+        &id,
+        query.stream,
         query.offset,
+        query.limit,
+        query.tail,
     )
     .await
     {
-        Ok(runs) => {
-            let responses: Vec<RunResponse> = runs.into_iter().map(RunResponse::from).collect();
-            (StatusCode::OK, Json(json!(responses))).into_response()
-        }
-        Err(e) => {
-            error!("Failed to list runs: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Internal server error"})),
-            )
-                .into_response()
-        }
+        Ok(slice) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(slice),
+        )
+            .into_response(),
+        Err(e) => db_error("Failed to read run log", e, "Run not found"),
     }
 }
 
-/// GET /api/v1/runs/:id
-pub async fn get_run(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+/// GET /api/v1/runs/:id/log/download — the whole stream as text/plain,
+/// streamed 1 MiB at a time (never fully buffered in memory).
+pub async fn download_run_log(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<DownloadQuery>,
+) -> Response {
     let conn = match state.db.connect().await {
         Ok(c) => c,
-        Err(e) => {
-            error!("Database connection error: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Internal server error"})),
-            )
-                .into_response();
-        }
+        Err(e) => return internal("Database connection error", e),
+    };
+    // Validate existence up front so a missing run is a clean 404.
+    let first = match read_log(&conn, &id, query.stream, Some(0), Some(MAX_LOG_LIMIT), None).await {
+        Ok(s) => s,
+        Err(e) => return db_error("Failed to read run log", e, "Run not found"),
     };
 
-    match db::runs::get_job_run_by_id(&conn, &id).await {
-        Ok(run) => (StatusCode::OK, Json(json!(RunResponse::from(run)))).into_response(),
-        Err(DbError::NotFound) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "Run not found"})),
-        )
-            .into_response(),
-        Err(e) => {
-            error!("Failed to get run: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Internal server error"})),
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(2);
+    let stream_kind = query.stream;
+    let run_id = id.clone();
+    tokio::spawn(async move {
+        let mut requested = 0i64;
+        let mut slice = first;
+        loop {
+            if slice.offset > requested {
+                let note = format!(
+                    "\n[cron-rs] ... {} bytes omitted (output cap) ...\n",
+                    slice.offset - requested
+                );
+                if tx.send(Ok(note.into_bytes())).await.is_err() {
+                    return;
+                }
+            }
+            if !slice.data.is_empty() && tx.send(Ok(slice.data.into_bytes())).await.is_err() {
+                return;
+            }
+            if slice.next_offset >= slice.total_bytes || slice.next_offset <= requested {
+                return;
+            }
+            requested = slice.next_offset;
+            slice = match read_log(
+                &conn,
+                &run_id,
+                stream_kind,
+                Some(requested),
+                Some(MAX_LOG_LIMIT),
+                None,
             )
-                .into_response()
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    return;
+                }
+            };
         }
-    }
+    });
+
+    let body = Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let filename = format!(
+        "attachment; filename=\"run-{}-{}.log\"",
+        id.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect::<String>(),
+        match stream_kind {
+            LogStream::Stdout => "stdout",
+            LogStream::Stderr => "stderr",
+            LogStream::Combined => "combined",
+        }
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, filename)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .unwrap_or_else(|e| internal("Failed to build response", e))
 }
 
 /// GET /api/v1/runs/:id/hooks
-pub async fn list_hook_runs(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
+pub async fn list_hook_runs(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let conn = match state.db.connect().await {
         Ok(c) => c,
-        Err(e) => {
-            error!("Database connection error: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Internal server error"})),
-            )
-                .into_response();
-        }
+        Err(e) => return internal("Database connection error", e),
     };
-
-    match db::runs::get_job_run_by_id(&conn, &id).await {
-        Ok(_) => {}
-        Err(DbError::NotFound) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "Run not found"})),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            error!("Failed to get run: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Internal server error"})),
-            )
-                .into_response();
-        }
+    if let Err(e) = db::runs::get_job_run_summary(&conn, &id).await {
+        return db_error("Failed to get run", e, "Run not found");
     }
-
     match db::runs::list_hook_runs(&conn, &id).await {
         Ok(runs) => {
             let responses: Vec<HookRunResponse> =
                 runs.into_iter().map(HookRunResponse::from).collect();
             (StatusCode::OK, Json(json!(responses))).into_response()
         }
-        Err(e) => {
-            error!("Failed to list hook runs: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Internal server error"})),
-            )
-                .into_response()
-        }
-    }
-}
-
-/// GET /api/v1/tasks/:task_id/runs
-pub async fn list_task_runs(
-    State(state): State<AppState>,
-    Path(task_id): Path<String>,
-    Query(query): Query<ListRunsQuery>,
-) -> impl IntoResponse {
-    let conn = match state.db.connect().await {
-        Ok(c) => c,
-        Err(e) => {
-            error!("Database connection error: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Internal server error"})),
-            )
-                .into_response();
-        }
-    };
-
-    // Verify task exists
-    if let Err(e) = db::tasks::get_by_id(&conn, &task_id).await {
-        return match e {
-            DbError::NotFound => (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "Task not found"})),
-            )
-                .into_response(),
-            other => {
-                error!("Database error: {}", other);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": "Internal server error"})),
-                )
-                    .into_response()
-            }
-        };
-    }
-
-    let cutoff = query.since.as_deref().and_then(since_cutoff);
-    if query.include_output != Some(true) {
-        return match db::runs::list_job_run_summaries(
-            &conn,
-            Some(&task_id),
-            query.status.as_deref(),
-            cutoff.as_deref(),
-            query.limit,
-            query.offset,
-        )
-        .await
-        {
-            Ok(runs) => {
-                let responses: Vec<RunSummaryResponse> =
-                    runs.into_iter().map(RunSummaryResponse::from).collect();
-                (StatusCode::OK, Json(json!(responses))).into_response()
-            }
-            Err(e) => {
-                error!("Failed to list task run summaries: {}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": "Internal server error"})),
-                )
-                    .into_response()
-            }
-        };
-    }
-
-    match db::runs::list_job_runs(
-        &conn,
-        Some(&task_id),
-        query.status.as_deref(),
-        cutoff.as_deref(),
-        query.limit,
-        query.offset,
-    )
-    .await
-    {
-        Ok(runs) => {
-            let responses: Vec<RunResponse> = runs.into_iter().map(RunResponse::from).collect();
-            (StatusCode::OK, Json(json!(responses))).into_response()
-        }
-        Err(e) => {
-            error!("Failed to list task runs: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Internal server error"})),
-            )
-                .into_response()
-        }
+        Err(e) => internal("Failed to list hook runs", e),
     }
 }

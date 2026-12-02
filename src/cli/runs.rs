@@ -1,101 +1,7 @@
-use std::io::{self, Write};
-use std::path::PathBuf;
-
+use crate::cli::client::{api_client, ensure_token, read_token};
 use crate::cli::RunsCommands;
 use crate::config::Config;
 use crate::db;
-
-/// Build base URL and a reqwest client.
-fn api_client(config: &Config) -> (String, reqwest::Client) {
-    let base_url = format!("http://{}:{}", config.host, config.port);
-    let client = reqwest::Client::new();
-    (base_url, client)
-}
-
-/// Path to the token file.
-fn token_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| String::from("/root"));
-    PathBuf::from(home)
-        .join(".config")
-        .join("cron-rs")
-        .join("token")
-}
-
-/// Read the saved token.
-fn read_token() -> Option<String> {
-    std::fs::read_to_string(token_path())
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Save a token to disk.
-fn save_token(token: &str) -> anyhow::Result<()> {
-    let path = token_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, token)?;
-    Ok(())
-}
-
-/// Ensure we have a valid token.
-async fn ensure_token(base_url: &str, client: &reqwest::Client) -> anyhow::Result<String> {
-    if let Some(token) = read_token() {
-        let resp = client
-            .get(format!("{}/api/v1/tasks", base_url))
-            .header("Authorization", format!("Bearer {}", token))
-            .send()
-            .await;
-        match resp {
-            Ok(r) if r.status() != reqwest::StatusCode::UNAUTHORIZED => {
-                return Ok(token);
-            }
-            _ => {}
-        }
-    }
-
-    print!("Username: ");
-    io::stdout().flush()?;
-    let mut username = String::new();
-    io::stdin().read_line(&mut username)?;
-    let username = username.trim().to_string();
-
-    print!("Password: ");
-    io::stdout().flush()?;
-    let mut password = String::new();
-    io::stdin().read_line(&mut password)?;
-    let password = password.trim().to_string();
-
-    let resp = client
-        .post(format!("{}/api/v1/auth/login", base_url))
-        .json(&serde_json::json!({
-            "username": username,
-            "password": password,
-        }))
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let body: serde_json::Value = resp.json().await.unwrap_or_default();
-        anyhow::bail!(
-            "Login failed: {}",
-            body.get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("unknown error")
-        );
-    }
-
-    let body: serde_json::Value = resp.json().await?;
-    let token = body
-        .get("token")
-        .and_then(|t| t.as_str())
-        .ok_or_else(|| anyhow::anyhow!("No token in login response"))?
-        .to_string();
-
-    save_token(&token)?;
-    Ok(token)
-}
 
 /// Resolve a task name to a task_id via API (or DB fallback).
 async fn resolve_task_id_for_filter(
@@ -319,9 +225,15 @@ async fn runs_list(
                 None
             };
 
-            let runs =
-                db::runs::list_job_runs(&conn, task_id_filter, status, None, Some(limit), Some(0))
-                    .await?;
+            let runs = db::runs::list_job_run_summaries(
+                &conn,
+                task_id_filter,
+                status,
+                None,
+                Some(limit),
+                Some(0),
+            )
+            .await?;
             let json_runs: Vec<serde_json::Value> = runs
                 .iter()
                 .map(|r| {
@@ -331,8 +243,6 @@ async fn runs_list(
                         "started_at": r.started_at,
                         "finished_at": r.finished_at,
                         "exit_code": r.exit_code,
-                        "stdout": r.stdout,
-                        "stderr": r.stderr,
                         "status": r.status.to_string(),
                         "attempt": r.attempt,
                         "duration_ms": r.duration_ms,
@@ -388,7 +298,8 @@ async fn runs_show(config: &Config, run_id: &str) -> anyhow::Result<()> {
             eprintln!("(daemon not reachable, reading directly from database)");
             let database = db::Database::new(&config.db_path).await?;
             let conn = database.connect().await?;
-            match db::runs::get_job_run_by_id(&conn, run_id).await {
+            match db::runs::get_job_run_with_output(&conn, run_id, db::output::MAX_LOG_LIMIT).await
+            {
                 Ok(run) => {
                     let json_run = serde_json::json!({
                         "id": run.id,
