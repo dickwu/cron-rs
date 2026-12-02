@@ -184,14 +184,10 @@ fn cleanup_db(path: &PathBuf) {
 
 /// Generate an argon2 password hash for "testpass123".
 fn hash_test_password() -> String {
-    use argon2::password_hash::rand_core::OsRng;
-    use argon2::password_hash::SaltString;
     use argon2::{Argon2, PasswordHasher};
 
-    let salt = SaltString::generate(&mut OsRng);
-    let argon2 = Argon2::default();
-    argon2
-        .hash_password(b"testpass123", &salt)
+    Argon2::default()
+        .hash_password(b"testpass123")
         .unwrap()
         .to_string()
 }
@@ -411,6 +407,12 @@ async fn t20_login_returns_valid_jwt() {
     );
     let token = json["token"].as_str().unwrap();
     assert!(!token.is_empty(), "Token should not be empty");
+    let expires_in = json["expires_in"].as_u64().expect("expires_in");
+    assert!(expires_in > 0);
+    let expires_at = json["expires_at"].as_str().expect("expires_at");
+    let expires_at = chrono::DateTime::parse_from_rfc3339(expires_at).unwrap();
+    let delta = expires_at.timestamp() - chrono::Utc::now().timestamp();
+    assert!((delta - expires_in as i64).abs() <= 5);
 
     cleanup_db(&path);
 }
@@ -2730,17 +2732,15 @@ async fn empty_jwt_secret_is_rejected() {
     // Even if the daemon were started anyway, protected routes refuse to
     // accept tokens signed with an empty key.
     let (app, path) = setup_app_with(config).await;
-    let forged = jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        &serde_json::json!({"sub": "admin", "exp": 4_000_000_000u64}),
-        &jsonwebtoken::EncodingKey::from_secret(b""),
-    )
-    .unwrap();
+    // HS256 over {"sub":"admin","exp":4000000000} with an empty key
+    // (jsonwebtoken >= 12 refuses to build an empty HMAC key, so it is
+    // precomputed).
+    let forged = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiIsImV4cCI6NDAwMDAwMDAwMH0.o-Z7Jr-Bao-9kUF8i3y28_AM039lChFvIdTSWAdzEWM";
     let response = app
         .oneshot(
             Request::builder()
                 .uri("/api/v1/tasks")
-                .header(http::header::AUTHORIZATION, auth_header(&forged))
+                .header(http::header::AUTHORIZATION, auth_header(forged))
                 .body(Body::empty())
                 .unwrap(),
         )

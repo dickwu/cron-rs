@@ -1,24 +1,24 @@
 [package]
 name = "cron-rs"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 description = "Systemd timer management platform with error hooks and observability"
 
 [dependencies]
 axum = { version = "0.8", features = ["macros"] }
 clap = { version = "4", features = ["derive"] }
-libsql = "0.9"
+libsql = "0.10"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "compression-br"] }
-jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-argon2 = "0.5"
+argon2 = "0.6"
 thiserror = "2"
 anyhow = "1"
 async-trait = "0.1"
@@ -28,13 +28,13 @@ rand = "0.10"
 hex = "0.4"
 http-body-util = "0.1"
 rust-embed = { version = "8", optional = true }
-mime_guess = "2"
+mime_guess = { version = "2", optional = true }
 tokio-stream = { version = "0.1", features = ["sync"] }
 rpassword = "7"
 
 [features]
 default = []
-embed-web = ["rust-embed"]
+embed-web = ["rust-embed", "mime_guess"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
