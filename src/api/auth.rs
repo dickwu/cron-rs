@@ -161,11 +161,9 @@ pub async fn login(
         exp,
     };
 
-    match encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(state.config.jwt_secret.as_bytes()),
-    ) {
+    match EncodingKey::from_secret(state.config.jwt_secret.as_bytes())
+        .and_then(|key| encode(&Header::default(), &claims, &key))
+    {
         Ok(token) => (
             StatusCode::OK,
             Json(json!({

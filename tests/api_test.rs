@@ -2732,17 +2732,15 @@ async fn empty_jwt_secret_is_rejected() {
     // Even if the daemon were started anyway, protected routes refuse to
     // accept tokens signed with an empty key.
     let (app, path) = setup_app_with(config).await;
-    let forged = jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        &serde_json::json!({"sub": "admin", "exp": 4_000_000_000u64}),
-        &jsonwebtoken::EncodingKey::from_secret(b""),
-    )
-    .unwrap();
+    // HS256 over {"sub":"admin","exp":4000000000} with an empty key
+    // (jsonwebtoken >= 12 refuses to build an empty HMAC key, so it is
+    // precomputed).
+    let forged = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiIsImV4cCI6NDAwMDAwMDAwMH0.o-Z7Jr-Bao-9kUF8i3y28_AM039lChFvIdTSWAdzEWM";
     let response = app
         .oneshot(
             Request::builder()
                 .uri("/api/v1/tasks")
-                .header(http::header::AUTHORIZATION, auth_header(&forged))
+                .header(http::header::AUTHORIZATION, auth_header(forged))
                 .body(Body::empty())
                 .unwrap(),
         )

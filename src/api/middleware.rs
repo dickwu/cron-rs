@@ -51,12 +51,15 @@ pub async fn require_auth(request: Request, next: Next) -> Response {
         }
     };
 
+    let Ok(key) = DecodingKey::from_secret(jwt_secret.as_bytes()) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error": "Server misconfigured: invalid CRON_RS_JWT_SECRET"})),
+        )
+            .into_response();
+    };
     let validation = Validation::new(Algorithm::HS256);
-    match decode::<Claims>(
-        &token,
-        &DecodingKey::from_secret(jwt_secret.as_bytes()),
-        &validation,
-    ) {
+    match decode::<Claims>(&token, &key, &validation) {
         Ok(_token_data) => next.run(request).await,
         Err(_) => (
             StatusCode::UNAUTHORIZED,
