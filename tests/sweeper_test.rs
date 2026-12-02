@@ -148,6 +148,8 @@ async fn sweep_marks_run_with_dead_pid_as_crashed() {
     cleanup_db(&path);
 }
 
+// Liveness is checked through /proc, so this only holds on Linux.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sweep_spares_run_with_live_pid() {
     let path = temp_db_path();

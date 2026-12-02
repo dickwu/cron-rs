@@ -164,7 +164,8 @@ fn process_start_time(pid: i64) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::from_timestamp_millis(millis)
 }
 
-#[cfg(test)]
+// process_start_time reads /proc, so these only run on Linux.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
