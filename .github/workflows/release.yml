@@ -14,18 +14,18 @@ jobs:
     name: Build dashboard
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: dickwu/cron-rs-web
           path: cron-rs-web
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
       - run: npm ci
         working-directory: cron-rs-web
       - run: npm run build
         working-directory: cron-rs-web
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: web-out
           path: cron-rs-web/out
@@ -51,7 +51,7 @@ jobs:
             prefix: cron-rs-web
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -69,7 +69,7 @@ jobs:
 
       - name: Fetch dashboard export
         if: matrix.flavour == 'web'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: web-out
           # rust-embed reads ../cron-rs-web/out relative to Cargo.toml
@@ -86,7 +86,7 @@ jobs:
           tar czf ../../../${{ matrix.prefix }}-${{ matrix.target }}.tar.gz cron-rs
           cd ../../..
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.prefix }}-${{ matrix.target }}
           path: ${{ matrix.prefix }}-${{ matrix.target }}.tar.gz
@@ -95,15 +95,15 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: cron-rs-*
           merge-multiple: true
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
