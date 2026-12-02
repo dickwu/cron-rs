@@ -95,7 +95,8 @@ cargo install --git https://github.com/dickwu/cron-rs
 | `cron-rs init --username <u> --password-stdin --host 0.0.0.0` | Non-interactive SSH/server setup (password read from stdin) |
 | `cron-rs init --force` | Overwrite an existing `.env` (new JWT secret: all tokens become invalid) |
 | `cron-rs passwd [--password-stdin] [--rotate-secret]` | Change the admin password in `.env` (optionally rotate the JWT secret) |
-| `cron-rs login [--username <u>] [--password-stdin]` | Log in and save the token to `~/.config/cron-rs/token` (mode 0600) |
+| `cron-rs login [--username <u>] [--password-stdin]` | Log in and save the token to `~/.config/cron-rs/token` (mode 0600). `--password-stdin` reads the first line of stdin; without it the password is prompted with no echo (TTY only) |
+| `cron-rs logout` | Delete the saved token file |
 | `cron-rs daemon` | Start the API server in the foreground |
 | `cron-rs daemon --host 0.0.0.0 --port 9746` | Start the API server with runtime bind overrides |
 | `cron-rs service install --host 0.0.0.0 --start` | Install and start the daemon with `systemctl --user` |
@@ -148,7 +149,8 @@ CLI commands that talk to the daemon resolve credentials in this order:
 3. An interactive username/password prompt -- **only when stdin is a TTY**.
 
 When stdin is not a terminal the CLI never prompts; it exits non-zero with a
-message naming these options:
+message naming these options (and says so when the saved token was rejected
+because it expired or the JWT secret changed):
 
 ```bash
 # a) Token in the environment
@@ -156,14 +158,24 @@ export CRON_RS_TOKEN="$(curl -s -X POST http://127.0.0.1:9746/api/v1/auth/login 
   -H 'content-type: application/json' \
   -d '{"username":"admin","password":"..."}' | jq -r .token)"
 
-# b) Log in once, token saved 0600
-printf '%s' "$ADMIN_PASSWORD" | cron-rs login --username admin --password-stdin
+# b) Log in once, token saved 0600 (valid for CRON_RS_TOKEN_EXPIRY, default 7d)
+printf '%s\n' "$ADMIN_PASSWORD" | cron-rs login --username admin --password-stdin
+#    e.g. from a root-only password file:
+cron-rs login --username admin --password-stdin < /root/.config/cron-rs/password
 
 # c) Local mode: no daemon, no credentials
 cron-rs task create nightly-report --command /opt/report.sh \
   --schedule '*-*-* 03:00:00' --tags reports --local
 cron-rs task edit nightly-report --schedule '*-*-* 04:00:00' --local
 ```
+
+`--password-stdin` reads one line from stdin and drops the trailing newline. The
+password is never taken from argv, echoed, or logged. `cron-rs login` prints
+when the token expires; `POST /api/v1/auth/login` returns
+`{"token", "expires_in", "expires_at"}`. Tokens are stateless JWTs, so
+`cron-rs logout` only deletes the local file; to revoke every issued token run
+`cron-rs passwd --rotate-secret` and restart the daemon. There is no refresh
+endpoint: when a token expires, log in again.
 
 `--local` (on `task create` / `task edit`) skips HTTP entirely: it opens the
 database from `<config-dir>/.env` (`CRON_RS_DB`) and runs the *same* handler
@@ -236,7 +248,7 @@ Configuration is stored in `~/cron-rs/.env` (created by `cron-rs init`).
 | `CRON_RS_HOST` | `127.0.0.1` | Bind address |
 | `CRON_RS_PORT` | `9746` | Bind port |
 | `CRON_RS_DB` | `~/cron-rs/cron-rs.db` | Database path |
-| `CRON_RS_TOKEN_EXPIRY` | `24h` | JWT token expiry |
+| `CRON_RS_TOKEN_EXPIRY` | `7d` | Lifetime of newly issued JWTs: `<n>d`, `<n>h`, `<n>m`, `<n>s` or plain seconds. Invalid values fall back to `7d`; values above `365d` are clamped. `.env` files written by older `init` versions contain `24h` -- edit it and restart the daemon to get longer-lived CLI tokens |
 | `CRON_RS_CONFIG_DIR` | `~/cron-rs` | Config directory |
 | `CRON_RS_CORS_ORIGIN` | -- (any origin) | Comma-separated allowed origins, e.g. `http://10.0.0.5:3000`; `none` = same-origin only. See Security. |
 | `CRON_RS_TOKEN` | -- | CLI only: bearer token used instead of the saved token / prompt |

@@ -110,6 +110,9 @@ async fn main() -> anyhow::Result<()> {
         } => {
             cli::client::run_login(username, password_stdin).await?;
         }
+        Commands::Logout => {
+            cli::client::run_logout()?;
+        }
         Commands::Passwd {
             password_stdin,
             rotate_secret,

@@ -411,6 +411,12 @@ async fn t20_login_returns_valid_jwt() {
     );
     let token = json["token"].as_str().unwrap();
     assert!(!token.is_empty(), "Token should not be empty");
+    let expires_in = json["expires_in"].as_u64().expect("expires_in");
+    assert!(expires_in > 0);
+    let expires_at = json["expires_at"].as_str().expect("expires_at");
+    let expires_at = chrono::DateTime::parse_from_rfc3339(expires_at).unwrap();
+    let delta = expires_at.timestamp() - chrono::Utc::now().timestamp();
+    assert!((delta - expires_in as i64).abs() <= 5);
 
     cleanup_db(&path);
 }

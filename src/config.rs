@@ -85,7 +85,7 @@ impl Config {
                 .unwrap_or(9746),
             db_path,
             token_expiry: std::env::var("CRON_RS_TOKEN_EXPIRY")
-                .unwrap_or_else(|_| "24h".to_string()),
+                .unwrap_or_else(|_| "7d".to_string()),
             config_dir,
             timezone: std::env::var("CRON_RS_TIMEZONE")
                 .unwrap_or_default()

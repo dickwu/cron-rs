@@ -119,7 +119,7 @@ CRON_RS_JWT_SECRET={jwt_secret}
 CRON_RS_HOST={host}
 CRON_RS_PORT={port}
 CRON_RS_DB={db_path}
-CRON_RS_TOKEN_EXPIRY=24h
+CRON_RS_TOKEN_EXPIRY=7d
 CRON_RS_CONFIG_DIR={config_dir}
 "#,
         username = dotenv_quote(&username),

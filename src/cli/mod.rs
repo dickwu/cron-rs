@@ -64,10 +64,14 @@ pub enum Commands {
         /// Username (defaults to CRON_RS_USERNAME / admin)
         #[arg(long)]
         username: Option<String>,
-        /// Read the password from stdin instead of prompting
+        /// Read the password from the first line of stdin instead of
+        /// prompting (never pass it as an argument)
         #[arg(long)]
         password_stdin: bool,
     },
+
+    /// Delete the saved token (~/.config/cron-rs/token)
+    Logout,
 
     /// Change the admin password stored in <config-dir>/.env
     Passwd {
