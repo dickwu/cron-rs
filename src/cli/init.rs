@@ -1,8 +1,6 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHasher};
 
 use crate::cli::client::{prompt_password, read_secret_from_stdin, stdin_is_tty};
@@ -176,9 +174,9 @@ fn new_jwt_secret() -> String {
 }
 
 fn hash_password(password: &str) -> anyhow::Result<String> {
-    let salt = SaltString::generate(&mut OsRng);
+    // argon2 0.6 generates a random 16-byte salt from the OS RNG.
     Ok(Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map_err(|e| anyhow::anyhow!("Failed to hash password: {}", e))?
         .to_string())
 }

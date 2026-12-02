@@ -184,14 +184,10 @@ fn cleanup_db(path: &PathBuf) {
 
 /// Generate an argon2 password hash for "testpass123".
 fn hash_test_password() -> String {
-    use argon2::password_hash::rand_core::OsRng;
-    use argon2::password_hash::SaltString;
     use argon2::{Argon2, PasswordHasher};
 
-    let salt = SaltString::generate(&mut OsRng);
-    let argon2 = Argon2::default();
-    argon2
-        .hash_password(b"testpass123", &salt)
+    Argon2::default()
+        .hash_password(b"testpass123")
         .unwrap()
         .to_string()
 }

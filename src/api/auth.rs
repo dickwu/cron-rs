@@ -233,6 +233,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verifies_hashes_written_by_argon2_0_5() {
+        // Written by `cron-rs init` 0.1.6 (argon2 0.5); existing .env files
+        // must keep working after the argon2 0.6 upgrade.
+        use argon2::PasswordVerifier;
+        let hash = "$argon2id$v=19$m=19456,t=2,p=1$ZKqnfP21m3u4OwsDO2npTA$81SRHCtLICpcTIg0j1zXGj1X//pfus4V7fN++PObDug";
+        let parsed = argon2::PasswordHash::new(hash).unwrap();
+        let a = argon2::Argon2::default();
+        assert!(a.verify_password(b"legacy-pass-0.5", &parsed).is_ok());
+        assert!(a.verify_password(b"wrong", &parsed).is_err());
+    }
+
+    #[test]
     fn parse_expiry_units() {
         assert_eq!(parse_expiry("7d"), Some(7 * 24 * 3600));
         assert_eq!(parse_expiry("24h"), Some(86_400));
