@@ -7,7 +7,7 @@ description = "Systemd timer management platform with error hooks and observabil
 [dependencies]
 axum = { version = "0.8", features = ["macros"] }
 clap = { version = "4", features = ["derive"] }
-libsql = "0.9"
+libsql = "0.10"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
